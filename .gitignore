@@ -10,3 +10,8 @@ Thumbs.db
 *.key
 .vscode/
 .idea/
+config.local.toml
+*.local.*
+.dev.vars
+.wrangler/
+node_modules/

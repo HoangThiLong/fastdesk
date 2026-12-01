@@ -22,16 +22,23 @@ rust-version = "1.85"
 anyhow = "1.0.105"
 bytes = "1.12.2"
 crossbeam-channel = "0.5.17"
+ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+hex = "0.4.3"
+keyring = "4.2.0"
 openh264 = "0.9.10"
 parking_lot = "0.13.0"
 postcard = { version = "1.2.0", features = ["alloc"] }
+rand = "0.10.4"
 serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11.3"
 slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "compat-1-2"] }
 slint-build = "1.19.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

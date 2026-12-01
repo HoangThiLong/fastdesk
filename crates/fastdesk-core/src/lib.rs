@@ -1,14 +1,20 @@
+pub mod auth;
+pub mod config;
 pub mod session;
+pub mod trust_store;
 
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use thiserror::Error;
 use tracing_subscriber::EnvFilter;
 
+pub use auth::{DeviceIdentity, PairingChallenge, PairingVerifyResult};
+pub use config::{IceTransportPolicy, LocalRuntimeConfig, TurnConfig};
 pub use session::{
     process_working_set_mb, HeartbeatTracker, LatestQueue, MetricsAggregator, SessionFsm,
     SessionMetrics,
 };
+pub use trust_store::{InMemoryTrustStore, KeyringTrustStore, TrustStore, TrustedDevice};
 
 /// Top-level error type for FastDesk session orchestration and configuration.
 #[derive(Debug, Error)]

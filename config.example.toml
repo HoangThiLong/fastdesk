@@ -1,0 +1,14 @@
+[signaling]
+# Set your Cloudflare Worker WSS URL in config.local.toml or FASTDESK_SIGNALING_URL
+url = ""
+
+[ice]
+stun_urls = ["stun:stun.l.google.com:19302"]
+# "all" (prefer Direct P2P) or "relay" (force TURN relay for fallback testing)
+transport_policy = "all"
+
+[turn]
+# Fill Metered Open Relay credentials in config.local.toml or FASTDESK_TURN_* env vars
+urls = []
+username = ""
+credential = ""
