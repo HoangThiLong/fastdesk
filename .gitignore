@@ -1,0 +1,12 @@
+/target/
+**/*.rs.bk
+*.pdb
+*.log
+.env
+.DS_Store
+Thumbs.db
+*.exe
+*.pem
+*.key
+.vscode/
+.idea/
