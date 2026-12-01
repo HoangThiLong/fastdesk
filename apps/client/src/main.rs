@@ -5,18 +5,33 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use fastdesk_codec::{DecodedFrame, OpenH264Decoder, VideoDecoder};
-use fastdesk_core::{init_tracing, HeartbeatTracker, LatestQueue, MetricsAggregator, SessionState};
+use fastdesk_core::{
+    init_tracing, DeviceIdentity, HeartbeatTracker, LatestQueue, LocalRuntimeConfig,
+    MetricsAggregator, SessionState,
+};
 use fastdesk_input::slint_key_to_vk;
 use fastdesk_network::{
-    FrameReassembler, IncomingPacket, LanUdpTransport, ReassembleStatus, SessionTransport,
-    MAX_UDP_DATAGRAM_BYTES,
+    build_room_ws_url, FrameReassembler, IncomingPacket, LanUdpTransport, ReassembleStatus,
+    SessionTransport, SignalingClient, WebRtcTransport, MAX_UDP_DATAGRAM_BYTES,
 };
 use fastdesk_protocol::{
-    map_client_pos_to_video_norm, ButtonState, InputEvent, MouseButton, WireMessage,
+    map_client_pos_to_video_norm, ButtonState, InputEvent, MouseButton, SignalingMessage,
+    WireMessage,
 };
 use fastdesk_ui::{apply_session_state, MainWindow, VideoSurface};
 use parking_lot::Mutex;
 use slint::{ComponentHandle, Weak};
+
+#[derive(Clone)]
+enum ClientTarget {
+    LanUdp(SocketAddr),
+    WebRtc {
+        signaling_url_override: Option<String>,
+        room: String,
+        pairing_code: String,
+        force_relay: bool,
+    },
+}
 
 struct EncodedPacket {
     timestamp_us: u64,
@@ -102,7 +117,7 @@ impl ClientSessionHandle {
 }
 
 fn start_client_session(
-    target_addr: SocketAddr,
+    target: ClientTarget,
     weak_window: Weak<MainWindow>,
     surface: Arc<Mutex<VideoSurface>>,
 ) -> ClientSessionHandle {
@@ -154,14 +169,15 @@ fn start_client_session(
         let mut fps_window = Instant::now();
 
         while !stop_dec.load(Ordering::Relaxed) {
-            if queue_dec.pop().is_none() {
+            let mut next_pkt = queue_dec.pop();
+            if next_pkt.is_none() {
                 match rx_wake_dec.recv_timeout(Duration::from_millis(50)) {
-                    Ok(()) => {}
+                    Ok(()) => next_pkt = queue_dec.pop(),
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            while let Some(pkt) = queue_dec.pop() {
+            while let Some(pkt) = next_pkt {
                 if stop_dec.load(Ordering::Relaxed) {
                     break;
                 }
@@ -214,6 +230,7 @@ fn start_client_session(
                         });
                     }
                 }
+                next_pkt = queue_dec.pop();
             }
         }
     });
@@ -224,7 +241,7 @@ fn start_client_session(
     let dropped_net = Arc::clone(&dropped_atomic);
     let runtime_thread = std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .build()
         {
@@ -241,230 +258,44 @@ fn start_client_session(
         };
 
         rt.block_on(async move {
-            let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
-            let transport = match LanUdpTransport::bind(bind_addr, Some(target_addr)).await {
-                Ok(t) => t,
-                Err(err) => {
-                    let msg = format!("UDP bind failed: {err}");
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(win) = weak_window.upgrade() {
-                            apply_session_state(&win, &SessionState::Error(msg));
-                        }
-                    });
-                    return;
+            match target {
+                ClientTarget::LanUdp(target_addr) => {
+                    run_lan_udp_client_loop(
+                        target_addr,
+                        weak_window,
+                        stop_net,
+                        inp_net,
+                        queue_net,
+                        tx_wake_dec,
+                        rtt_atomic,
+                        dropped_net,
+                        wheel_rx,
+                    )
+                    .await;
                 }
-            };
-
-            let mut recv_buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES + 256];
-            let mut session_id = None;
-            let hello = WireMessage::Hello {
-                protocol_version: 1,
-                width: 1280,
-                height: 720,
-                fps: 30,
-            };
-
-            for attempt in 0..4 {
-                if stop_net.load(Ordering::Relaxed) {
-                    return;
-                }
-                let _ = transport.send_control(&hello).await;
-                let deadline = tokio::time::sleep(Duration::from_millis(500));
-                tokio::pin!(deadline);
-
-                tokio::select! {
-                    _ = &mut deadline => {
-                        tracing::debug!(session_id = "none", event = "hello_retry", attempt, "Retrying Hello");
-                    }
-                    res = transport.recv_from(&mut recv_buf) => {
-                        if let Ok((_from, Some(IncomingPacket::Control(WireMessage::HelloAck { accepted: true, session_id: sid })))) = res {
-                            session_id = Some(sid);
-                            break;
-                        }
-                    }
+                ClientTarget::WebRtc {
+                    signaling_url_override,
+                    room,
+                    pairing_code,
+                    force_relay,
+                } => {
+                    run_webrtc_client_loop(
+                        signaling_url_override,
+                        room,
+                        pairing_code,
+                        force_relay,
+                        weak_window,
+                        stop_net,
+                        inp_net,
+                        queue_net,
+                        tx_wake_dec,
+                        rtt_atomic,
+                        dropped_net,
+                        wheel_rx,
+                    )
+                    .await;
                 }
             }
-
-            let Some(sid) = session_id else {
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(win) = weak_window.upgrade() {
-                        apply_session_state(
-                            &win,
-                            &SessionState::Error(format!("No response from host {target_addr}")),
-                        );
-                    }
-                });
-                return;
-            };
-
-            tracing::info!(
-                session_id = sid,
-                event = "client_connected",
-                host = %target_addr,
-                "Connected to FastDesk Host"
-            );
-
-            let weak_conn = weak_window.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(win) = weak_conn.upgrade() {
-                    apply_session_state(&win, &SessionState::Connected);
-                }
-            });
-
-            let mut reassembler = FrameReassembler::new();
-            let mut ping_interval = tokio::time::interval(Duration::from_secs(1));
-            let mut retry_interval = tokio::time::interval(Duration::from_millis(40));
-            let mut metrics_interval = tokio::time::interval(Duration::from_secs(30));
-            metrics_interval.tick().await;
-            let session_start = Instant::now();
-            let mut heartbeat = HeartbeatTracker::new(Duration::from_millis(3500));
-            let mut metrics = MetricsAggregator::new();
-            let mut last_keyframe_req = Instant::now() - Duration::from_secs(2);
-
-            while !stop_net.load(Ordering::Relaxed) {
-                tokio::select! {
-                    _ = metrics_interval.tick() => {
-                        let drops = dropped_net.swap(0, Ordering::Relaxed);
-                        metrics.record_drops(drops);
-                        let snap = metrics.snapshot_and_reset();
-                        tracing::info!(
-                            session_id = sid,
-                            event = "session_metrics",
-                            fps = snap.fps,
-                            rtt_ms = snap.rtt_ms,
-                            bitrate_kbps = snap.bitrate_kbps,
-                            dropped_frames = snap.dropped_frames,
-                            ram_mb = format!("{:.1}", snap.ram_mb),
-                            "Client 30s session metrics"
-                        );
-                    }
-                    _ = inp_net.mouse_notify.notified() => {
-                        let pos = inp_net.latest_mouse.lock().take();
-                        if let Some((x_norm, y_norm)) = pos {
-                            let _ = transport
-                                .send_control(&WireMessage::Input(InputEvent::MouseMove { x_norm, y_norm }))
-                                .await;
-                        }
-                    }
-                    _ = inp_net.reliable_notify.notified() => {
-                        while let Ok((dx, dy)) = wheel_rx.try_recv() {
-                            let _ = transport
-                                .send_control(&WireMessage::Input(InputEvent::MouseWheel {
-                                    delta_x: dx,
-                                    delta_y: dy,
-                                }))
-                                .await;
-                        }
-                        let to_send: Vec<(u32, InputEvent)> = {
-                            let mut pending = inp_net.pending_reliable.lock();
-                            let now = Instant::now();
-                            let mut batch = Vec::new();
-                            for item in pending.iter_mut() {
-                                if item.retries_left > 0 && now.duration_since(item.last_sent) >= Duration::from_millis(40) {
-                                    item.last_sent = now;
-                                    item.retries_left -= 1;
-                                    batch.push((item.seq, item.event.clone()));
-                                }
-                            }
-                            pending.retain(|item| item.retries_left > 0);
-                            batch
-                        };
-                        for (seq, event) in to_send {
-                            let _ = transport
-                                .send_control(&WireMessage::ReliableInput { seq, event })
-                                .await;
-                        }
-                    }
-                    _ = retry_interval.tick() => {
-                        let to_retry: Vec<(u32, InputEvent)> = {
-                            let mut pending = inp_net.pending_reliable.lock();
-                            let now = Instant::now();
-                            let mut batch = Vec::new();
-                            for item in pending.iter_mut() {
-                                if item.retries_left > 0 && now.duration_since(item.last_sent) >= Duration::from_millis(40) {
-                                    item.last_sent = now;
-                                    item.retries_left -= 1;
-                                    batch.push((item.seq, item.event.clone()));
-                                }
-                            }
-                            pending.retain(|item| item.retries_left > 0);
-                            batch
-                        };
-                        for (seq, event) in to_retry {
-                            let _ = transport
-                                .send_control(&WireMessage::ReliableInput { seq, event })
-                                .await;
-                        }
-                    }
-                    _ = ping_interval.tick() => {
-                        if heartbeat.is_timed_out() {
-                            tracing::warn!(session_id = sid, event = "host_timeout", "Lost connection to host (>3.5s)");
-                            let weak_err = weak_window.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(win) = weak_err.upgrade() {
-                                    apply_session_state(&win, &SessionState::Error("Host connection lost (>3s)".into()));
-                                }
-                            });
-                            break;
-                        }
-                        let ts = session_start.elapsed().as_micros() as u64;
-                        let _ = transport.send_control(&WireMessage::Ping { timestamp_us: ts }).await;
-                    }
-                    recv_res = transport.recv_from(&mut recv_buf) => {
-                        let Ok((_from, Some(pkt))) = recv_res else {
-                            continue;
-                        };
-                        heartbeat.mark_rx();
-
-                        match pkt {
-                            IncomingPacket::VideoChunk { header, payload } => {
-                                match reassembler.push_chunk(header, payload) {
-                                    ReassembleStatus::Complete { timestamp_us, data, .. } => {
-                                        metrics.record_frame(data.len());
-                                        if queue_net.push_latest(EncodedPacket {
-                                            timestamp_us,
-                                            data: data.to_vec(),
-                                        }) {
-                                            dropped_net.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        let _ = tx_wake_dec.try_send(());
-                                    }
-                                    ReassembleStatus::DroppedAskKeyframe => {
-                                        dropped_net.fetch_add(1, Ordering::Relaxed);
-                                        if last_keyframe_req.elapsed() >= Duration::from_millis(500) {
-                                            last_keyframe_req = Instant::now();
-                                            let _ = transport.send_control(&WireMessage::RequestKeyframe).await;
-                                        }
-                                    }
-                                    ReassembleStatus::Pending | ReassembleStatus::Ignored => {}
-                                }
-                            }
-                            IncomingPacket::Control(WireMessage::Pong { timestamp_us }) => {
-                                let now_us = session_start.elapsed().as_micros() as u64;
-                                let rtt = (now_us.saturating_sub(timestamp_us) / 1000) as u32;
-                                rtt_atomic.store(rtt, Ordering::Relaxed);
-                                metrics.set_rtt_ms(rtt);
-                            }
-                            IncomingPacket::Control(WireMessage::InputAck { seq }) => {
-                                inp_net.pending_reliable.lock().retain(|item| item.seq != seq);
-                            }
-                            IncomingPacket::Control(WireMessage::Disconnect) => {
-                                let weak_disc = weak_window.clone();
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    if let Some(win) = weak_disc.upgrade() {
-                                        apply_session_state(&win, &SessionState::Disconnected);
-                                    }
-                                });
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-
-            let _ = transport.send_control(&WireMessage::Disconnect).await;
-            let _ = transport.send_control(&WireMessage::Disconnect).await;
         });
     });
 
@@ -476,8 +307,657 @@ fn start_client_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_lan_udp_client_loop(
+    target_addr: SocketAddr,
+    weak_window: Weak<MainWindow>,
+    stop_net: Arc<AtomicBool>,
+    inp_net: InputSender,
+    queue_net: Arc<LatestQueue<EncodedPacket>>,
+    tx_wake_dec: crossbeam_channel::Sender<()>,
+    rtt_atomic: Arc<AtomicU32>,
+    dropped_net: Arc<std::sync::atomic::AtomicU64>,
+    wheel_rx: crossbeam_channel::Receiver<(i16, i16)>,
+) {
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
+    let transport = match LanUdpTransport::bind(bind_addr, Some(target_addr)).await {
+        Ok(t) => t,
+        Err(err) => {
+            let msg = format!("UDP bind failed: {err}");
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = weak_window.upgrade() {
+                    apply_session_state(&win, &SessionState::Error(msg));
+                }
+            });
+            return;
+        }
+    };
+
+    let mut recv_buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES + 256];
+    let mut session_id = None;
+    let hello = WireMessage::Hello {
+        protocol_version: 1,
+        width: 1280,
+        height: 720,
+        fps: 30,
+    };
+
+    for attempt in 0..4 {
+        if stop_net.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = transport.send_control(&hello).await;
+        let deadline = tokio::time::sleep(Duration::from_millis(500));
+        tokio::pin!(deadline);
+
+        tokio::select! {
+            _ = &mut deadline => {
+                tracing::debug!(session_id = "none", event = "hello_retry", attempt, "Retrying Hello");
+            }
+            res = transport.recv_from(&mut recv_buf) => {
+                if let Ok((_from, Some(IncomingPacket::Control(WireMessage::HelloAck { accepted: true, session_id: sid })))) = res {
+                    session_id = Some(sid);
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some(sid) = session_id else {
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = weak_window.upgrade() {
+                apply_session_state(
+                    &win,
+                    &SessionState::Error(format!("No response from host {target_addr}")),
+                );
+            }
+        });
+        return;
+    };
+
+    tracing::info!(
+        session_id = sid,
+        event = "client_connected",
+        host = %target_addr,
+        "Connected to FastDesk Host"
+    );
+
+    let weak_conn = weak_window.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(win) = weak_conn.upgrade() {
+            apply_session_state(&win, &SessionState::Connected);
+        }
+    });
+
+    let mut reassembler = FrameReassembler::new();
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(1));
+    let mut retry_interval = tokio::time::interval(Duration::from_millis(40));
+    let mut metrics_interval = tokio::time::interval(Duration::from_secs(30));
+    metrics_interval.tick().await;
+    let session_start = Instant::now();
+    let mut heartbeat = HeartbeatTracker::new(Duration::from_millis(3500));
+    let mut metrics = MetricsAggregator::new();
+    let mut last_keyframe_req = Instant::now() - Duration::from_secs(2);
+
+    while !stop_net.load(Ordering::Relaxed) {
+        tokio::select! {
+            _ = metrics_interval.tick() => {
+                let drops = dropped_net.swap(0, Ordering::Relaxed);
+                metrics.record_drops(drops);
+                let snap = metrics.snapshot_and_reset();
+                tracing::info!(
+                    session_id = sid,
+                    event = "session_metrics",
+                    fps = snap.fps,
+                    rtt_ms = snap.rtt_ms,
+                    bitrate_kbps = snap.bitrate_kbps,
+                    dropped_frames = snap.dropped_frames,
+                    ram_mb = format!("{:.1}", snap.ram_mb),
+                    "Client 30s session metrics"
+                );
+            }
+            _ = inp_net.mouse_notify.notified() => {
+                let pos = inp_net.latest_mouse.lock().take();
+                if let Some((x_norm, y_norm)) = pos {
+                    let _ = transport
+                        .send_control(&WireMessage::Input(InputEvent::MouseMove { x_norm, y_norm }))
+                        .await;
+                }
+            }
+            _ = inp_net.reliable_notify.notified() => {
+                while let Ok((dx, dy)) = wheel_rx.try_recv() {
+                    let _ = transport
+                        .send_control(&WireMessage::Input(InputEvent::MouseWheel {
+                            delta_x: dx,
+                            delta_y: dy,
+                        }))
+                        .await;
+                }
+                let to_send: Vec<(u32, InputEvent)> = {
+                    let mut pending = inp_net.pending_reliable.lock();
+                    let now = Instant::now();
+                    let mut batch = Vec::new();
+                    for item in pending.iter_mut() {
+                        if item.retries_left > 0 && now.duration_since(item.last_sent) >= Duration::from_millis(40) {
+                            item.last_sent = now;
+                            item.retries_left -= 1;
+                            batch.push((item.seq, item.event.clone()));
+                        }
+                    }
+                    pending.retain(|item| item.retries_left > 0);
+                    batch
+                };
+                for (seq, event) in to_send {
+                    let _ = transport
+                        .send_control(&WireMessage::ReliableInput { seq, event })
+                        .await;
+                }
+            }
+            _ = retry_interval.tick() => {
+                let to_retry: Vec<(u32, InputEvent)> = {
+                    let mut pending = inp_net.pending_reliable.lock();
+                    let now = Instant::now();
+                    let mut batch = Vec::new();
+                    for item in pending.iter_mut() {
+                        if item.retries_left > 0 && now.duration_since(item.last_sent) >= Duration::from_millis(40) {
+                            item.last_sent = now;
+                            item.retries_left -= 1;
+                            batch.push((item.seq, item.event.clone()));
+                        }
+                    }
+                    pending.retain(|item| item.retries_left > 0);
+                    batch
+                };
+                for (seq, event) in to_retry {
+                    let _ = transport
+                        .send_control(&WireMessage::ReliableInput { seq, event })
+                        .await;
+                }
+            }
+            _ = ping_interval.tick() => {
+                if heartbeat.is_timed_out() {
+                    tracing::warn!(session_id = sid, event = "host_timeout", "Lost connection to host (>3.5s)");
+                    let weak_err = weak_window.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = weak_err.upgrade() {
+                            apply_session_state(&win, &SessionState::Error("Host connection lost (>3s)".into()));
+                        }
+                    });
+                    break;
+                }
+                let ts = session_start.elapsed().as_micros() as u64;
+                let _ = transport.send_control(&WireMessage::Ping { timestamp_us: ts }).await;
+            }
+            recv_res = transport.recv_from(&mut recv_buf) => {
+                let Ok((_from, Some(pkt))) = recv_res else {
+                    continue;
+                };
+                heartbeat.mark_rx();
+
+                match pkt {
+                    IncomingPacket::VideoChunk { header, payload } => {
+                        match reassembler.push_chunk(header, payload) {
+                            ReassembleStatus::Complete { timestamp_us, data, .. } => {
+                                metrics.record_frame(data.len());
+                                if queue_net.push_latest(EncodedPacket {
+                                    timestamp_us,
+                                    data: data.to_vec(),
+                                }) {
+                                    dropped_net.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let _ = tx_wake_dec.try_send(());
+                            }
+                            ReassembleStatus::DroppedAskKeyframe => {
+                                dropped_net.fetch_add(1, Ordering::Relaxed);
+                                if last_keyframe_req.elapsed() >= Duration::from_millis(500) {
+                                    last_keyframe_req = Instant::now();
+                                    let _ = transport.send_control(&WireMessage::RequestKeyframe).await;
+                                }
+                            }
+                            ReassembleStatus::Pending | ReassembleStatus::Ignored => {}
+                        }
+                    }
+                    IncomingPacket::Control(WireMessage::Pong { timestamp_us }) => {
+                        let now_us = session_start.elapsed().as_micros() as u64;
+                        let rtt = (now_us.saturating_sub(timestamp_us) / 1000) as u32;
+                        rtt_atomic.store(rtt, Ordering::Relaxed);
+                        metrics.set_rtt_ms(rtt);
+                    }
+                    IncomingPacket::Control(WireMessage::InputAck { seq }) => {
+                        inp_net.pending_reliable.lock().retain(|item| item.seq != seq);
+                    }
+                    IncomingPacket::Control(WireMessage::Disconnect) => {
+                        let weak_disc = weak_window.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(win) = weak_disc.upgrade() {
+                                apply_session_state(&win, &SessionState::Disconnected);
+                            }
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let _ = transport.send_control(&WireMessage::Disconnect).await;
+    let _ = transport.send_control(&WireMessage::Disconnect).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_webrtc_client_loop(
+    signaling_url_override: Option<String>,
+    room: String,
+    pairing_code: String,
+    force_relay: bool,
+    weak_window: Weak<MainWindow>,
+    stop_net: Arc<AtomicBool>,
+    inp_net: InputSender,
+    queue_net: Arc<LatestQueue<EncodedPacket>>,
+    tx_wake_dec: crossbeam_channel::Sender<()>,
+    rtt_atomic: Arc<AtomicU32>,
+    dropped_net: Arc<std::sync::atomic::AtomicU64>,
+    wheel_rx: crossbeam_channel::Receiver<(i16, i16)>,
+) {
+    let runtime_cfg = match LocalRuntimeConfig::load(None) {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("Config load failed: {err}");
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = weak_window.upgrade() {
+                    apply_session_state(&win, &SessionState::Error(msg));
+                }
+            });
+            return;
+        }
+    };
+
+    let sig_base = signaling_url_override.unwrap_or_else(|| runtime_cfg.signaling_url.clone());
+    if sig_base.trim().is_empty() {
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = weak_window.upgrade() {
+                apply_session_state(
+                    &win,
+                    &SessionState::Error("Missing signaling URL (pass --signaling-url or configure config.local.toml)".into()),
+                );
+            }
+        });
+        return;
+    }
+
+    let udp_addrs = if sig_base.contains("127.0.0.1") || sig_base.contains("localhost") {
+        vec!["127.0.0.1:0".to_string()]
+    } else {
+        vec!["0.0.0.0:0".to_string()]
+    };
+
+    let client_id = DeviceIdentity::generate();
+    let ws_url = build_room_ws_url(&sig_base, &room, "client");
+    let mut signaling = match SignalingClient::connect(&ws_url).await {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = format!("Signaling connect failed: {err}");
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = weak_window.upgrade() {
+                    apply_session_state(&win, &SessionState::Error(msg));
+                }
+            });
+            return;
+        }
+    };
+
+    if let Err(err) = signaling
+        .send(&SignalingMessage::PairRequest {
+            device_id: client_id.device_id(),
+            device_name: "FastDesk-Client".into(),
+            client_pubkey_hex: client_id.public_key_hex(),
+            pairing_code,
+            auth_token: String::new(),
+        })
+        .await
+    {
+        let msg = format!("PairRequest failed: {err}");
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = weak_window.upgrade() {
+                apply_session_state(&win, &SessionState::Error(msg));
+            }
+        });
+        return;
+    }
+
+    let mut host_pubkey = None;
+    let (offer_sdp, offer_sig) = loop {
+        if stop_net.load(Ordering::Relaxed) {
+            return;
+        }
+        match signaling.recv().await {
+            Ok(Some(SignalingMessage::PairResult {
+                accepted: true,
+                host_pubkey_hex,
+                ..
+            })) => {
+                host_pubkey = Some(host_pubkey_hex);
+            }
+            Ok(Some(SignalingMessage::PairResult {
+                accepted: false,
+                reason,
+                ..
+            })) => {
+                let msg = format!("Pairing rejected: {reason}");
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_window.upgrade() {
+                        apply_session_state(&win, &SessionState::Error(msg));
+                    }
+                });
+                return;
+            }
+            Ok(Some(SignalingMessage::Offer { sdp, dtls_sig_hex })) => {
+                if let Some(hp) = host_pubkey.take() {
+                    break (hp, (sdp, dtls_sig_hex));
+                }
+            }
+            Ok(Some(SignalingMessage::Error { message })) => {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_window.upgrade() {
+                        apply_session_state(&win, &SessionState::Error(message));
+                    }
+                });
+                return;
+            }
+            Ok(None) => {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_window.upgrade() {
+                        apply_session_state(&win, &SessionState::Error("Signaling closed".into()));
+                    }
+                });
+                return;
+            }
+            Err(err) => {
+                let msg = format!("Signaling receive failed: {err}");
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_window.upgrade() {
+                        apply_session_state(&win, &SessionState::Error(msg));
+                    }
+                });
+                return;
+            }
+            Ok(Some(_)) => {}
+        }
+    };
+
+    let (offer_sdp_str, offer_sig_str) = offer_sig;
+    let host_pubkey_str = offer_sdp;
+    let transport = match WebRtcTransport::new(&runtime_cfg, force_relay, udp_addrs).await {
+        Ok(t) => Arc::new(t),
+        Err(err) => {
+            let msg = format!("WebRTC init failed: {err}");
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = weak_window.upgrade() {
+                    apply_session_state(&win, &SessionState::Error(msg));
+                }
+            });
+            return;
+        }
+    };
+
+    let route = match transport
+        .establish_as_answerer(
+            &mut signaling,
+            &client_id,
+            &host_pubkey_str,
+            &offer_sdp_str,
+            &offer_sig_str,
+            Duration::from_secs(20),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = format!("WebRTC handshake failed: {err}");
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = weak_window.upgrade() {
+                    apply_session_state(&win, &SessionState::Error(msg));
+                }
+            });
+            let _ = transport.close().await;
+            return;
+        }
+    };
+
+    let session_id = 1u64;
+    tracing::info!(
+        session_id,
+        event = "client_webrtc_connected",
+        room = %room,
+        route = %route.display_summary(),
+        "Connected to FastDesk Host over WebRTC H.264"
+    );
+
+    let weak_conn = weak_window.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(win) = weak_conn.upgrade() {
+            apply_session_state(&win, &SessionState::Connected);
+        }
+    });
+
+    let video_notify = transport.video_notify_handle();
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(1));
+    let mut retry_interval = tokio::time::interval(Duration::from_millis(40));
+    let mut metrics_interval = tokio::time::interval(Duration::from_secs(30));
+    metrics_interval.tick().await;
+    let session_start = Instant::now();
+    let mut heartbeat = HeartbeatTracker::new(Duration::from_secs(6));
+    let mut metrics = MetricsAggregator::new();
+    let mut prev_transport_drops = 0u64;
+
+    while !stop_net.load(Ordering::Relaxed) {
+        while let Some(frame) = transport.pop_video_frame() {
+            heartbeat.mark_rx();
+            metrics.record_frame(frame.data.len());
+            if queue_net.push_latest(EncodedPacket {
+                timestamp_us: session_start.elapsed().as_micros() as u64,
+                data: frame.data,
+            }) {
+                dropped_net.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = tx_wake_dec.try_send(());
+        }
+
+        tokio::select! {
+            _ = video_notify.notified() => {}
+            _ = metrics_interval.tick() => {
+                let drops = dropped_net.swap(0, Ordering::Relaxed);
+                let total_t_drops = transport.video_dropped_frames();
+                let t_delta = total_t_drops.saturating_sub(prev_transport_drops);
+                prev_transport_drops = total_t_drops;
+                metrics.record_drops(drops + t_delta);
+                let snap = metrics.snapshot_and_reset();
+                tracing::info!(
+                    session_id,
+                    event = "session_metrics",
+                    fps = snap.fps,
+                    rtt_ms = snap.rtt_ms,
+                    bitrate_kbps = snap.bitrate_kbps,
+                    dropped_frames = snap.dropped_frames,
+                    ram_mb = format!("{:.1}", snap.ram_mb),
+                    "WebRTC Client 30s session metrics"
+                );
+            }
+            _ = inp_net.mouse_notify.notified() => {
+                let pos = inp_net.latest_mouse.lock().take();
+                if let Some((x_norm, y_norm)) = pos {
+                    let _ = transport
+                        .send_control(&WireMessage::Input(InputEvent::MouseMove { x_norm, y_norm }))
+                        .await;
+                }
+            }
+            _ = inp_net.reliable_notify.notified() => {
+                while let Ok((dx, dy)) = wheel_rx.try_recv() {
+                    let _ = transport
+                        .send_control(&WireMessage::Input(InputEvent::MouseWheel {
+                            delta_x: dx,
+                            delta_y: dy,
+                        }))
+                        .await;
+                }
+                let to_send: Vec<(u32, InputEvent)> = {
+                    let mut pending = inp_net.pending_reliable.lock();
+                    let now = Instant::now();
+                    let mut batch = Vec::new();
+                    for item in pending.iter_mut() {
+                        if item.retries_left > 0 && now.duration_since(item.last_sent) >= Duration::from_millis(40) {
+                            item.last_sent = now;
+                            item.retries_left -= 1;
+                            batch.push((item.seq, item.event.clone()));
+                        }
+                    }
+                    pending.retain(|item| item.retries_left > 0);
+                    batch
+                };
+                for (seq, event) in to_send {
+                    let _ = transport
+                        .send_control(&WireMessage::ReliableInput { seq, event })
+                        .await;
+                }
+            }
+            _ = retry_interval.tick() => {
+                let to_retry: Vec<(u32, InputEvent)> = {
+                    let mut pending = inp_net.pending_reliable.lock();
+                    let now = Instant::now();
+                    let mut batch = Vec::new();
+                    for item in pending.iter_mut() {
+                        if item.retries_left > 0 && now.duration_since(item.last_sent) >= Duration::from_millis(40) {
+                            item.last_sent = now;
+                            item.retries_left -= 1;
+                            batch.push((item.seq, item.event.clone()));
+                        }
+                    }
+                    pending.retain(|item| item.retries_left > 0);
+                    batch
+                };
+                for (seq, event) in to_retry {
+                    let _ = transport
+                        .send_control(&WireMessage::ReliableInput { seq, event })
+                        .await;
+                }
+            }
+            _ = ping_interval.tick() => {
+                if heartbeat.is_timed_out() {
+                    tracing::warn!(session_id, event = "host_timeout", "Lost WebRTC connection to host (>6s)");
+                    let weak_err = weak_window.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = weak_err.upgrade() {
+                            apply_session_state(&win, &SessionState::Error("Host connection lost (>6s)".into()));
+                        }
+                    });
+                    break;
+                }
+                let ts = session_start.elapsed().as_micros() as u64;
+                let _ = transport.send_control(&WireMessage::Ping { timestamp_us: ts }).await;
+            }
+            maybe_ctrl = transport.recv_control() => {
+                let Some(msg) = maybe_ctrl else {
+                    let weak_disc = weak_window.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = weak_disc.upgrade() {
+                            apply_session_state(&win, &SessionState::Disconnected);
+                        }
+                    });
+                    break;
+                };
+                heartbeat.mark_rx();
+                match msg {
+                    WireMessage::Pong { timestamp_us } => {
+                        let now_us = session_start.elapsed().as_micros() as u64;
+                        let rtt = (now_us.saturating_sub(timestamp_us) / 1000) as u32;
+                        rtt_atomic.store(rtt, Ordering::Relaxed);
+                        metrics.set_rtt_ms(rtt);
+                    }
+                    WireMessage::InputAck { seq } => {
+                        inp_net.pending_reliable.lock().retain(|item| item.seq != seq);
+                    }
+                    WireMessage::Disconnect => {
+                        let weak_disc = weak_window.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(win) = weak_disc.upgrade() {
+                                apply_session_state(&win, &SessionState::Disconnected);
+                            }
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let _ = transport.send_control(&WireMessage::Disconnect).await;
+    let _ = transport.close().await;
+}
+
+fn parse_connect_target(raw: &str) -> Result<ClientTarget, String> {
+    let trimmed = raw.trim();
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Ok(ClientTarget::LanUdp(addr));
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("webrtc://") {
+        let (room_part, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let room = if room_part.trim().is_empty() {
+            "fastdesk-task4".to_string()
+        } else {
+            room_part.trim().to_string()
+        };
+        let mut code = String::new();
+        for pair in query.split('&') {
+            if let Some(("code", v)) = pair.split_once('=') {
+                code = v.trim().to_string();
+            }
+        }
+        return Ok(ClientTarget::WebRtc {
+            signaling_url_override: None,
+            room,
+            pairing_code: code,
+            force_relay: false,
+        });
+    }
+
+    if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+        let (base, query) = trimmed.split_once('?').unwrap_or((trimmed, ""));
+        let mut room = "fastdesk-task4".to_string();
+        let mut code = String::new();
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "room" && !v.trim().is_empty() {
+                    room = v.trim().to_string();
+                } else if k == "code" {
+                    code = v.trim().to_string();
+                }
+            }
+        }
+        return Ok(ClientTarget::WebRtc {
+            signaling_url_override: Some(base.to_string()),
+            room,
+            pairing_code: code,
+            force_relay: false,
+        });
+    }
+
+    Err(format!(
+        "Invalid target '{trimmed}': expected IP:PORT (LAN UDP), ws://host/ws?room=...&code=..., or webrtc://room?code=..."
+    ))
+}
+
+fn cli_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
 fn main() -> Result<()> {
     init_tracing("fastdesk-client");
+
+    let args: Vec<String> = std::env::args().collect();
+    let cli_webrtc = args.iter().any(|a| a == "--webrtc");
 
     let window = MainWindow::new()?;
     apply_session_state(&window, &SessionState::Disconnected);
@@ -493,24 +973,40 @@ fn main() -> Result<()> {
             return;
         };
         let raw = addr_text.to_string();
-        match raw.parse::<SocketAddr>() {
-            Ok(addr) => {
+        match parse_connect_target(&raw) {
+            Ok(target) => {
                 if let Some(old) = sess_connect.lock().take() {
                     old.shutdown();
                 }
                 apply_session_state(&win, &SessionState::Connecting);
                 let handle =
-                    start_client_session(addr, weak_connect.clone(), Arc::clone(&surf_connect));
+                    start_client_session(target, weak_connect.clone(), Arc::clone(&surf_connect));
                 *sess_connect.lock() = Some(handle);
             }
             Err(err) => {
-                apply_session_state(
-                    &win,
-                    &SessionState::Error(format!("Invalid host address '{raw}': {err}")),
-                );
+                apply_session_state(&win, &SessionState::Error(err));
             }
         }
     });
+
+    if cli_webrtc {
+        let room = cli_value(&args, "--room").unwrap_or_else(|| "fastdesk-task4".to_string());
+        let pairing_code = cli_value(&args, "--code").unwrap_or_default();
+        let signaling_url_override = cli_value(&args, "--signaling-url");
+        let force_relay = args.iter().any(|a| a == "--force-relay");
+        apply_session_state(&window, &SessionState::Connecting);
+        let handle = start_client_session(
+            ClientTarget::WebRtc {
+                signaling_url_override,
+                room,
+                pairing_code,
+                force_relay,
+            },
+            window.as_weak(),
+            Arc::clone(&surface),
+        );
+        *active_session.lock() = Some(handle);
+    }
 
     let weak_disconnect = window.as_weak();
     let sess_disconnect = Arc::clone(&active_session);

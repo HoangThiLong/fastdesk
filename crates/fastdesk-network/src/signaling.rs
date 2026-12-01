@@ -1,14 +1,170 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use fastdesk_protocol::SignalingMessage;
 use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpListener;
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, Mutex};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{accept_hdr_async, connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::NetworkError;
 
 const MAX_RECONNECT_ATTEMPTS: u32 = 3;
+
+/// Appends `?room=<room_id>&role=<role>` (or `&...` if query exists) cleanly to a signaling base URL.
+pub fn build_room_ws_url(base_url: &str, room_id: &str, role: &str) -> String {
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    format!("{base_url}{sep}room={room_id}&role={role}")
+}
+
+/// Lightweight local WebSocket room relay mirroring the Cloudflare Durable Object contract
+/// for zero-dependency loopback/LAN WebRTC tests without external Worker dependencies.
+pub struct LocalSignalingServer {
+    local_addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LocalSignalingServer {
+    pub async fn bind(addr: SocketAddr) -> Result<Self, NetworkError> {
+        let listener = TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+
+        let rooms: Arc<Mutex<HashMap<String, RoomPeers>>> = Arc::new(Mutex::new(HashMap::new()));
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _peer)) = listener.accept().await {
+                let rooms_conn = Arc::clone(&rooms);
+                tokio::spawn(async move {
+                    let _ = handle_local_ws_conn(stream, rooms_conn).await;
+                });
+            }
+        });
+
+        Ok(Self { local_addr, task })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn ws_base_url(&self) -> String {
+        format!("ws://{}/ws", self.local_addr)
+    }
+}
+
+impl Drop for LocalSignalingServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+struct RoomPeers {
+    host_tx: Option<mpsc::UnboundedSender<String>>,
+    client_tx: Option<mpsc::UnboundedSender<String>>,
+}
+
+fn parse_room_role(query: Option<&str>) -> (String, String) {
+    let mut room = "default".to_string();
+    let mut role = "client".to_string();
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "room" && !v.trim().is_empty() {
+                    room = v.trim().to_string();
+                } else if k == "role" && (v.trim() == "host" || v.trim() == "client") {
+                    role = v.trim().to_string();
+                }
+            }
+        }
+    }
+    (room, role)
+}
+
+#[allow(clippy::result_large_err)]
+async fn handle_local_ws_conn(
+    stream: TcpStream,
+    rooms: Arc<Mutex<HashMap<String, RoomPeers>>>,
+) -> Result<(), NetworkError> {
+    let mut parsed_room = String::from("default");
+    let mut parsed_role = String::from("client");
+
+    let ws = accept_hdr_async(
+        stream,
+        |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+            let (r, rl) = parse_room_role(req.uri().query());
+            parsed_room = r;
+            parsed_role = rl;
+            Ok(resp)
+        },
+    )
+    .await
+    .map_err(|e| NetworkError::Signaling(format!("local WS handshake failed: {e}")))?;
+
+    let (mut sink, mut source) = ws.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+    {
+        let mut guard = rooms.lock().await;
+        let entry = guard.entry(parsed_room.clone()).or_default();
+        if parsed_role == "host" {
+            entry.host_tx = Some(tx);
+        } else {
+            entry.client_tx = Some(tx);
+        }
+    }
+
+    let send_task = tokio::spawn(async move {
+        while let Some(text) = rx.recv().await {
+            if sink.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(msg_res) = source.next().await {
+        match msg_res {
+            Ok(Message::Text(text)) => {
+                let target_tx = {
+                    let guard = rooms.lock().await;
+                    guard.get(&parsed_room).and_then(|room| {
+                        if parsed_role == "host" {
+                            room.client_tx.clone()
+                        } else {
+                            room.host_tx.clone()
+                        }
+                    })
+                };
+                if let Some(peer_tx) = target_tx {
+                    let _ = peer_tx.send(text.to_string());
+                }
+            }
+            Ok(Message::Close(_)) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    send_task.abort();
+    {
+        let mut guard = rooms.lock().await;
+        if let Some(entry) = guard.get_mut(&parsed_room) {
+            if parsed_role == "host" {
+                entry.host_tx = None;
+            } else {
+                entry.client_tx = None;
+            }
+            if entry.host_tx.is_none() && entry.client_tx.is_none() {
+                guard.remove(&parsed_room);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// WebSocket signaling client using `tokio-tungstenite` with `rustls` (`webpki-roots`).
 pub struct SignalingClient {
