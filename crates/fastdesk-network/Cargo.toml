@@ -1,0 +1,19 @@
+[package]
+name = "fastdesk-network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+fastdesk-protocol = { path = "../fastdesk-protocol" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+fastdesk-codec = { path = "../fastdesk-codec" }
+
+[[test]]
+name = "lan_loopback_e2e"
+path = "../../tests/lan_loopback_e2e.rs"

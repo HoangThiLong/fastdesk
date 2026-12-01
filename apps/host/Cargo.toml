@@ -1,0 +1,16 @@
+[package]
+name = "fastdesk-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+fastdesk-capture = { path = "../../crates/fastdesk-capture" }
+fastdesk-codec = { path = "../../crates/fastdesk-codec" }
+fastdesk-core = { path = "../../crates/fastdesk-core" }
+fastdesk-input = { path = "../../crates/fastdesk-input" }
+fastdesk-network = { path = "../../crates/fastdesk-network" }
+fastdesk-protocol = { path = "../../crates/fastdesk-protocol" }
+tokio = { workspace = true }
+tracing = { workspace = true }

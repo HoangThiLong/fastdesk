@@ -1,0 +1,160 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "../themes/dark.slint";
+
+export component StreamView inherits Rectangle {
+    in property <string> status-label: "Connected";
+    in property <int> fps: 0;
+    in property <int> latency-ms: 0;
+    in property <image> video-frame;
+    in property <bool> has-frame: false;
+    callback disconnect-clicked();
+    callback pointer-moved(float, float, float, float);
+    callback pointer-button(int, bool, float, float, float, float);
+    callback pointer-scrolled(float, float);
+    callback key-input(string, bool);
+
+    background: #05070A;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        Rectangle {
+            height: 44px;
+            background: Theme.elevated;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+
+                    Text {
+                        text: "FastDesk Session";
+                        color: Theme.text-primary;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        height: 22px;
+                        border-radius: 11px;
+                        background: status-label == "Connected" ? Theme.status-connected
+                            : status-label == "Error" ? Theme.status-error
+                            : Theme.status-connecting;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: status-label;
+                                color: #0D1117;
+                                font-size: 11px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.fps + " FPS · " + root.latency-ms + " ms";
+                        color: Theme.accent;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    Button {
+                        text: "Disconnect";
+                        clicked => {
+                            root.disconnect-clicked();
+                        }
+                    }
+                }
+            }
+        }
+
+        video-focus := FocusScope {
+            vertical-stretch: 1;
+
+            key-pressed(event) => {
+                root.key-input(event.text, true);
+                accept
+            }
+
+            key-released(event) => {
+                root.key-input(event.text, false);
+                accept
+            }
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                background: #05070A;
+
+                if root.has-frame: Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.video-frame;
+                    image-fit: contain;
+                }
+
+                if !root.has-frame: Text {
+                    text: "Waiting for 720p30 video frames from Host...";
+                    color: Theme.text-muted;
+                    font-size: 14px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                touch := TouchArea {
+                    width: 100%;
+                    height: 100%;
+
+                    moved => {
+                        root.pointer-moved(
+                            self.mouse-x / 1px,
+                            self.mouse-y / 1px,
+                            self.width / 1px,
+                            self.height / 1px
+                        );
+                    }
+
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down {
+                            video-focus.focus();
+                        }
+                        if event.kind == PointerEventKind.down || event.kind == PointerEventKind.up {
+                            let btn = event.button == PointerEventButton.left ? 0
+                                : event.button == PointerEventButton.right ? 1
+                                : event.button == PointerEventButton.middle ? 2 : -1;
+                            if btn >= 0 {
+                                root.pointer-button(
+                                    btn,
+                                    event.kind == PointerEventKind.down,
+                                    self.mouse-x / 1px,
+                                    self.mouse-y / 1px,
+                                    self.width / 1px,
+                                    self.height / 1px
+                                );
+                            }
+                        }
+                    }
+
+                    scroll-event(event) => {
+                        root.pointer-scrolled(event.delta-x / 1px, event.delta-y / 1px);
+                        accept
+                    }
+                }
+            }
+        }
+    }
+}

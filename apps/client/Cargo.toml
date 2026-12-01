@@ -1,0 +1,19 @@
+[package]
+name = "fastdesk-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+crossbeam-channel = { workspace = true }
+fastdesk-codec = { path = "../../crates/fastdesk-codec" }
+fastdesk-core = { path = "../../crates/fastdesk-core" }
+fastdesk-input = { path = "../../crates/fastdesk-input" }
+fastdesk-network = { path = "../../crates/fastdesk-network" }
+fastdesk-protocol = { path = "../../crates/fastdesk-protocol" }
+fastdesk-ui = { path = "../../crates/fastdesk-ui" }
+parking_lot = { workspace = true }
+slint = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

@@ -1,0 +1,11 @@
+[package]
+name = "fastdesk-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastdesk-protocol = { path = "../fastdesk-protocol" }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+windows = { workspace = true }

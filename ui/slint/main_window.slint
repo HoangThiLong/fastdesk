@@ -1,0 +1,66 @@
+import { Theme } from "../themes/dark.slint";
+import { ConnectView } from "connect_view.slint";
+import { StreamView } from "stream_view.slint";
+
+export component MainWindow inherits Window {
+    title: "FastDesk";
+    preferred-width: 1024px;
+    preferred-height: 640px;
+    min-width: 640px;
+    min-height: 420px;
+    background: Theme.bg;
+
+    in-out property <string> host-address: "127.0.0.1:9000";
+    in-out property <string> status-label: "Disconnected";
+    in-out property <string> error-message: "";
+    in-out property <bool> in-stream-view: false;
+    in-out property <bool> is-connecting: false;
+    in-out property <int> fps: 0;
+    in-out property <int> latency-ms: 0;
+    in-out property <image> video-frame;
+    in-out property <bool> has-frame: false;
+
+    callback connect-requested(string);
+    callback disconnect-requested();
+    callback pointer-moved(float, float, float, float);
+    callback pointer-button(int, bool, float, float, float, float);
+    callback pointer-scrolled(float, float);
+    callback key-input(string, bool);
+
+    if !root.in-stream-view: ConnectView {
+        width: 100%;
+        height: 100%;
+        host-address <=> root.host-address;
+        status-label: root.status-label;
+        error-message: root.error-message;
+        is-connecting: root.is-connecting;
+        connect-clicked(addr) => {
+            root.connect-requested(addr);
+        }
+    }
+
+    if root.in-stream-view: StreamView {
+        width: 100%;
+        height: 100%;
+        status-label: root.status-label;
+        fps: root.fps;
+        latency-ms: root.latency-ms;
+        video-frame: root.video-frame;
+        has-frame: root.has-frame;
+        disconnect-clicked => {
+            root.disconnect-requested();
+        }
+        pointer-moved(x, y, w, h) => {
+            root.pointer-moved(x, y, w, h);
+        }
+        pointer-button(btn, pressed, x, y, w, h) => {
+            root.pointer-button(btn, pressed, x, y, w, h);
+        }
+        pointer-scrolled(dx, dy) => {
+            root.pointer-scrolled(dx, dy);
+        }
+        key-input(text, pressed) => {
+            root.key-input(text, pressed);
+        }
+    }
+}

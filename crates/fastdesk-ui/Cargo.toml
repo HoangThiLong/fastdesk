@@ -1,0 +1,13 @@
+[package]
+name = "fastdesk-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastdesk-core = { path = "../fastdesk-core" }
+slint = { workspace = true }
+tracing = { workspace = true }
+
+[build-dependencies]
+slint-build = { workspace = true }
