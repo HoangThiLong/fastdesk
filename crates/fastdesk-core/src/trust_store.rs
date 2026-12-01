@@ -47,6 +47,17 @@ fn hash_token(token: &str) -> String {
     hex::encode(digest)
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn generate_token() -> Zeroizing<String> {
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
@@ -96,7 +107,11 @@ impl TrustStore for InMemoryTrustStore {
         if dev.revoked {
             return Ok(false);
         }
-        Ok(dev.token_hash_hex == hash_token(token))
+        let candidate_hash = Zeroizing::new(hash_token(token));
+        Ok(constant_time_eq(
+            dev.token_hash_hex.as_bytes(),
+            candidate_hash.as_bytes(),
+        ))
     }
 
     fn revoke_device(&mut self, device_id: &str) -> Result<bool, CoreError> {
@@ -224,7 +239,11 @@ impl TrustStore for KeyringTrustStore {
         if dev.revoked {
             return Ok(false);
         }
-        Ok(dev.token_hash_hex == hash_token(token))
+        let candidate_hash = Zeroizing::new(hash_token(token));
+        Ok(constant_time_eq(
+            dev.token_hash_hex.as_bytes(),
+            candidate_hash.as_bytes(),
+        ))
     }
 
     fn revoke_device(&mut self, device_id: &str) -> Result<bool, CoreError> {

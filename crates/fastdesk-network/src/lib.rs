@@ -1,6 +1,7 @@
 pub mod lan_udp;
 pub mod packetizer;
 pub mod reassembler;
+pub mod signaling;
 
 use fastdesk_protocol::WireMessage;
 use thiserror::Error;
@@ -8,6 +9,7 @@ use thiserror::Error;
 pub use lan_udp::{IncomingPacket, LanUdpTransport};
 pub use packetizer::{PacketHeader, MAX_UDP_DATAGRAM_BYTES};
 pub use reassembler::{FrameReassembler, ReassembleStatus};
+pub use signaling::SignalingClient;
 
 /// Transport-level errors for LAN UDP and WebRTC sessions.
 #[derive(Debug, Error)]
@@ -16,6 +18,8 @@ pub enum NetworkError {
     Io(#[from] std::io::Error),
     #[error("protocol failure: {0}")]
     Protocol(#[from] fastdesk_protocol::ProtocolError),
+    #[error("signaling error: {0}")]
+    Signaling(String),
     #[error("connection closed")]
     Closed,
 }

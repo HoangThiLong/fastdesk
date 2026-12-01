@@ -7,8 +7,11 @@ license.workspace = true
 [dependencies]
 bytes = { workspace = true }
 fastdesk-protocol = { path = "../fastdesk-protocol" }
+futures-util = "0.3"
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

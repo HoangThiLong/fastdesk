@@ -1,5 +1,9 @@
+pub mod signaling;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use signaling::SignalingMessage;
 
 /// Errors produced when encoding or decoding FastDesk wire messages.
 #[derive(Debug, Error)]
