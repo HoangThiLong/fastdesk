@@ -1,167 +1,117 @@
 # FastDesk
 
-[English](#english) | [Tiếng Việt](#tiếng-việt)
+[English](#english) | [Tiếng Việt](#tieng-viet)
 
----
-
-## English
-
-Native Windows remote desktop / PC streaming application built with **Rust + Slint** (no Electron/WebView).
-
-### Week 1 Scope (720p30 LAN Vertical Slice)
-
-- **Host (`apps/host` → `fastdesk-host.exe`):** DXGI Desktop Duplication capture + D3D11 GPU downscale to `1280x720`, OpenH264 720p30 encode (configurable bitrate `1500`–`8000` kbps), LAN UDP & WebRTC (ICE/STUN/TURN) streaming, and optional Win32 `SendInput` injection.
-- **Client (`apps/client` → `fastdesk-client.exe`):** Unified Slint dark-mode UI (`HomeView` → `HostView` / `ClientView` → `StreamView`) for both hosting and connecting, WebRTC P2P/Relay + LAN UDP support, OpenH264 decode, live route/FPS/Bitrate/RTT/Dropped/RAM metrics, and mouse/wheel/keyboard forwarding.
-- **Shared Crates (`crates/`):**
-  - `fastdesk-core`: `SessionFsm`, `HeartbeatTracker`, `MetricsAggregator`, `LatestQueue`, `AppConfig`, `tracing` setup.
-  - `fastdesk-protocol`: `WireMessage`, `InputEvent`, `InputHeartbeat`, `postcard` serialization, letterbox coordinate mapping.
-  - `fastdesk-capture`: `ScreenCapturer` trait + `DxgiCapturer` + D3D11 `VideoProcessorBlt` downscaler.
-  - `fastdesk-codec`: `VideoEncoder` / `VideoDecoder` traits + `OpenH264Encoder` / `OpenH264Decoder`.
-  - `fastdesk-input`: `InputInjector` trait + `Win32InputInjector` + VK/scancode keymap + `MouseMoveCoalescer` (16 ms) + `MouseButtonGuard` (200 ms hold safety-net) + stuck-key guard.
-  - `fastdesk-network`: `SessionTransport` trait + `LanUdpTransport` + `WebRtcTransport` (dual input DataChannels: `input-unreliable` for `MouseMove`/`MouseWheel`/`InputHeartbeat` and `input-reliable` for `MouseButton`/`KeyEvent`/`Control`, plus 200 ms button watchdog), packetizer (`<= 1200B`), reassembler.
-  - `fastdesk-ui`: Slint `MainWindow` bindings & `VideoSurface`.
-- **Tests (`tests/lan_loopback_e2e.rs`, `tests/webrtc_loopback_e2e.rs`, `crates/fastdesk-network/tests/`):** Automated loopback UDP, WebRTC signaling/video/input, and 10% packet-loss / 300 ms button-release simulation tests.
-
-### Recent Updates (WebRTC, Unified UI & Input Reliability)
-
-- **Unified Host & Client UI (`HomeView` / `HostView` / `ClientView` / `StreamView`):** Single dark-mode flow for both hosting (auto-generated Room ID & 6-digit code, bitrate preset `1500`/`3000`/`5000`/`8000` kbps, `Enable input` toggle) and connecting, with live connection state (`Direct P2P` / `Relay` / error details) and bottom metrics bar. CLI flags (`--webrtc`, `--room`, `--code`, `--bitrate-kbps`, `--enable-input`) remain supported.
-- **Low-Latency Input Optimization:** Split WebRTC input into `input-unreliable` (`unordered, max_retransmits=0`) for `MouseMove`/`MouseWheel` with 16 ms coalescing + 100 ms `InputHeartbeat`, and `input-reliable` (`ordered, reliable`) for `MouseButton`/`KeyEvent`/`Control`.
-- **Mouse Button Release Fix:** Prevented reliable `MouseButton::Up` drops under queue pressure, flushed coalesced `MouseMove` both before and after `MouseButton::Released` (resetting the 16 ms cooldown), and added a 200 ms `Down -> Up` safety-net auto-release on Host.
-
-### Build Prerequisites (Windows 10/11 x64)
-
-1. **Rust stable** (`x86_64-pc-windows-msvc`)
-2. **Visual Studio Build Tools 2022** (Desktop development with C++ / Windows 10–11 SDK)
-3. **NASM** on `PATH` for OpenH264 x86_64 SIMD (`winget install NASM.NASM`)
-
-### Build & Test
-
-```powershell
-# Run fmt, clippy (-D warnings), workspace tests, and optional cargo-deny
-./scripts/run-tests.ps1
-
-# Build debug binaries
-./scripts/build-windows.ps1
-
-# Build optimized release binaries (recommended for 30fps testing)
-./scripts/build-windows.ps1 -Release
-```
-
-### Running Host & Client
-
-1. **Loopback / LAN (Video Only — Safe Default):**
-   ```powershell
-   # Terminal 1 (Host)
-   .\target\release\fastdesk-host.exe
-
-   # Terminal 2 (Client)
-   .\target\release\fastdesk-client.exe
-   ```
-   Enter `127.0.0.1:9000` (or `<Host-LAN-IP>:9000`) and click **Connect**.
-
-2. **Enabling Remote Input (`--enable-input`):**
-   Input injection is **OFF by default** to prevent feedback loops during 1-machine loopback tests. To allow mouse/keyboard control on the Host:
-   ```powershell
-   .\target\release\fastdesk-host.exe --enable-input
-   ```
-   > **Safety on 1-machine loopback:** Keep the Client window small in one corner. If the cursor is captured, press `Alt+Tab` to focus the Host terminal and press `Ctrl+C` (Host automatically releases all held keys), or press `Ctrl+Shift+Esc` to close `fastdesk-host.exe`.
-
-3. **Windows Firewall for 2-Machine LAN:**
-   ```powershell
-   New-NetFirewallRule -DisplayName "FastDesk UDP 9000" -Direction Inbound -Protocol UDP -LocalPort 9000 -Action Allow
-   ```
-
-### Reading `session_metrics` Logs
-
-Every 30 seconds during an active session, both Host and Client emit a `session_metrics` log:
-- `fps`: Frames sent/decoded per second (~27–30 under active motion; lower when screen is static).
-- `rtt_ms`: UDP Ping/Pong round-trip latency in milliseconds.
-- `bitrate_kbps`: Encoded/received H.264 stream bitrate.
-- `dropped_frames`: Frames dropped due to network loss or latest-wins queue overflow.
-- `ram_mb`: Process Working Set memory in MiB.
-
-### Standalone Distribution Note
-
-`dumpbin /dependents` confirms `fastdesk-host.exe` and `fastdesk-client.exe` only depend on standard Windows 10/11 system DLLs (`dxgi.dll`, `d3d11.dll`, `opengl32.dll`, `ws2_32.dll`, etc.) and `VCRUNTIME140.dll`. Target Windows machines without Visual Studio installed require the **Microsoft Visual C++ Redistributable 2015–2022 (x64)**.
+> **Trạng thái hiện tại / Status:** `v0.1.0-alpha` — Bản Alpha thử nghiệm nội bộ, đầy đủ tính năng cốt lõi để test rộng cùng bạn bè (chưa kiểm thử diện rộng).
 
 ---
 
 ## Tiếng Việt
 
-Ứng dụng remote desktop / PC streaming native cho Windows viết bằng **Rust + Slint** (không dùng Electron/WebView).
+**FastDesk** là ứng dụng remote desktop / PC streaming native cho Windows viết bằng **Rust + Slint** (không Electron/WebView), ưu tiên độ trễ thấp, bảo mật xác thực Ed25519 + DTLS và truyền hình ảnh H.264 720p30.
 
-### Phạm vi Tuần 1 (720p30 LAN Vertical Slice)
+### Tính năng hiện có (Alpha v0.1.0-alpha)
 
-- **Host (`apps/host` → `fastdesk-host.exe`):** Chụp màn hình qua DXGI Desktop Duplication + downscale trên GPU D3D11 về `1280x720`, mã hóa OpenH264 720p30 (bitrate tùy chọn `1500`–`8000` kbps), truyền qua LAN UDP & WebRTC (ICE/STUN/TURN) và hỗ trợ nhận điều khiển chuột/bàn phím bằng Win32 `SendInput`.
-- **Client (`apps/client` → `fastdesk-client.exe`):** Giao diện Slint dark mode thống nhất (`HomeView` → `HostView` / `ClientView` → `StreamView`) cho cả Host và Client, hỗ trợ WebRTC P2P/Relay và LAN UDP, giải mã OpenH264, hiển thị Route/FPS/Bitrate/RTT/Dropped/RAM realtime, gửi sự kiện chuột/cuộn/phím.
-- **Các crate dùng chung (`crates/`):**
-  - `fastdesk-core`: `SessionFsm`, `HeartbeatTracker`, `MetricsAggregator`, `LatestQueue`, `AppConfig`, cấu hình `tracing`.
-  - `fastdesk-protocol`: `WireMessage`, `InputEvent`, `InputHeartbeat`, tuần tự hóa `postcard`, chuẩn hóa tọa độ vùng video (letterbox/pillarbox).
-  - `fastdesk-capture`: Trait `ScreenCapturer` + `DxgiCapturer` + D3D11 `VideoProcessorBlt` downscaler.
-  - `fastdesk-codec`: Trait `VideoEncoder` / `VideoDecoder` + `OpenH264Encoder` / `OpenH264Decoder`.
-  - `fastdesk-input`: Trait `InputInjector` + `Win32InputInjector` + bảng ánh xạ VK/scancode + `MouseMoveCoalescer` (16 ms) + `MouseButtonGuard` (safety-net 200 ms) + cơ chế nhả phím kẹt (`stuck-key guard`).
-  - `fastdesk-network`: Trait `SessionTransport` + `LanUdpTransport` + `WebRtcTransport` (tách 2 kênh DataChannel: `input-unreliable` cho `MouseMove`/`MouseWheel`/`InputHeartbeat` và `input-reliable` cho `MouseButton`/`KeyEvent`/`Control`, kèm watchdog 200 ms), chia gói (`<= 1200B`), ghép frame (`FrameReassembler`).
-  - `fastdesk-ui`: Ràng buộc giao diện Slint `MainWindow` & `VideoSurface`.
-- **Tests (`tests/lan_loopback_e2e.rs`, `tests/webrtc_loopback_e2e.rs`, `crates/fastdesk-network/tests/`):** Integration test tự động kiểm tra UDP loopback, WebRTC signaling/video/input, mô phỏng 10% packet loss và cơ chế tự nhả chuột khi trễ 300 ms.
+1. **Truyền hình ảnh & Mạng (WebRTC + LAN UDP):**
+   - Chụp màn hình bằng DXGI Desktop Duplication + downscale trên GPU D3D11 về `1280x720`, mã hóa/giải mã OpenH264.
+   - Hỗ trợ **WebRTC** (STUN/TURN, tự chọn route `Direct P2P` hoặc `Relay`) và kết nối **LAN UDP** trực tiếp (`IP:Port`), kèm khôi phục keyframe tự động qua RTCP PLI.
+   - Chỉnh bitrate linh hoạt (`1500` / `3000` / `5000` / `8000` kbps) và đồng bộ từ Client sang Host.
+2. **Giao diện Slint thống nhất (`HomeView` → `HostView` / `ClientView` → `StreamView`):**
+   - Giao diện dark-mode thống nhất cho cả Host (chia sẻ màn hình) và Client (điều khiển từ xa).
+   - Hiển thị thông số thời gian thực trên thanh dưới: Route (`Direct P2P` / `Relay` / `LAN UDP`), FPS, Bitrate, RTT, Dropped frames, RAM.
+3. **Điều khiển Chuột & Bàn phím độ trễ thấp:**
+   - Tách 2 kênh DataChannel WebRTC:
+     - `input-unreliable` (`unordered, max_retransmits=0`): gửi `MouseMove` (16 ms coalescing) + `MouseWheel` + `InputHeartbeat` 100 ms.
+     - `input-reliable` (`ordered, reliable`): gửi `MouseButton`, `KeyEvent` và thông điệp điều khiển.
+   - Đồng bộ thứ tự `Move → Button`, bắt `PointerEventKind.move/cancel` trên Slint, chủ động nhả nút khi mất focus hoặc ngắt phiên, và safety-net tự nhả sau `2000 ms` im lặng hoàn toàn.
+4. **Danh sách Thiết bị đã tin cậy & Kết nối 1 chạm:**
+   - Xác thực định danh cặp khóa **Ed25519** (chống giả mạo & replay token) kết hợp lưu trữ an toàn qua **Windows Credential Manager (`KeyringTrustStore`)**.
+   - Host hiện prompt xác nhận **"Tin cậy thiết bị này?"**; từ các lần sau Client thấy trạng thái Online/Offline và nhấn **1 chạm ("Kết nối")** không cần nhập lại mã 6 số.
+5. **Wake-on-LAN (WoL) & Privacy Mode:**
+   - **Wake-on-LAN:** Host tự động nhận diện địa chỉ MAC card mạng vật lý và đồng bộ an toàn qua DTLS `input-reliable`. Client có nút **"Đánh thức"** trong danh sách thiết bị tin cậy để gửi magic packet 102 byte qua UDP broadcast.
+   - **Privacy Mode (Ẩn màn hình cục bộ):** Toggle trong `HostView` che đen toàn bộ màn hình vật lý Host bằng lớp phủ Win32 gắn `WDA_EXCLUDEFROMCAPTURE` (Client vẫn xem và điều khiển bình thường). Hỗ trợ tắt nhanh bằng phím tắt khẩn cấp **`Ctrl + Alt + P`**.
+6. **Hỗ trợ Gamepad (Xbox / PlayStation / HID):**
+   - Client đọc tay cầm qua `gilrs`, hiển thị trạng thái kết nối ngay trong `ClientView` và `StreamView`.
+   - Gửi analog sticks/triggers qua `input-unreliable` và nút bấm qua `input-reliable`.
+   - Host ánh xạ sang tay cầm Xbox 360 ảo thông qua **ViGEm (`vigem-client`)**.
+7. **Chuyển File hai chiều (Chunked + SHA-256):**
+   - Mở kênh WebRTC `file-transfer` ordered/reliable tách riêng (không gây nghẽn chuột/phím).
+   - Truyền chunk `16 KiB` với sliding window `128 KiB`, kiểm tra toàn vẹn **SHA-256** qua file tạm `.part` trước khi lưu.
+   - Hỗ trợ nút **"Gửi file"** kèm thanh tiến độ (`progress bar`) và nút **Hủy** trên `StreamView`, cùng ô cấu hình thư mục nhận (`Downloads\FastDesk`) trên `HostView`.
+8. **Xử lý cửa sổ quyền Admin & UAC:**
+   - Hỗ trợ chạy `FastDeskService` dưới quyền `LocalSystem` kết hợp worker `--elevated-worker` trong phiên desktop active giao tiếp qua Named Pipe (`\\.\pipe\fastdesk-elevated-input`) để vượt UIPI, điều khiển được Task Manager, PowerShell/Terminal Admin.
+   - Phát hiện **UAC Secure Desktop** (`Winlogon`) và hiển thị cảnh báo trực tiếp cho Client: *"Host đang có UAC prompt, cần xác nhận trên máy Host"*.
 
-### Cập nhật mới (WebRTC, UI thống nhất & Tối ưu Input)
+---
 
-- **UI thống nhất cho Host & Client (`HomeView` / `HostView` / `ClientView` / `StreamView`):** Một luồng dark-mode duy nhất cho cả chia sẻ màn hình (tự sinh Room ID & mã 6 số, chọn bitrate `1500`/`3000`/`5000`/`8000` kbps, bật/tắt `Cho phép điều khiển`) và kết nối tới Host, hiển thị trạng thái kết nối (`Direct P2P` / `Relay` / chi tiết lỗi) và dải thông số trực tiếp. Các CLI flags (`--webrtc`, `--room`, `--code`, `--bitrate-kbps`, `--enable-input`) vẫn được giữ nguyên.
-- **Tối ưu độ trễ Input:** Tách kênh `input-unreliable` (`unordered, max_retransmits=0`) cho `MouseMove`/`MouseWheel` với coalescing 16 ms + heartbeat 100 ms, và `input-reliable` (`ordered, reliable`) cho `MouseButton`/`KeyEvent`/`Control`.
-- **Sửa lỗi kẹt nhả chuột (`MouseButton::Up`):** Chống rớt gói reliable khi hàng đợi đầy, flush `MouseMove` cả trước và sau khi nhả chuột (reset cooldown 16 ms), và bổ sung safety-net tự nhả nút trên Host nếu quá 200 ms sau `Down` chưa nhận được `Up`.
+### Yêu cầu & Hướng dẫn cài đặt
 
-### Yêu cầu môi trường build (Windows 10/11 x64)
+#### Dành cho người dùng bản đóng gói (`fastdesk-alpha-pack.zip`)
 
-1. **Rust stable** (`x86_64-pc-windows-msvc`)
-2. **Visual Studio Build Tools 2022** (Desktop development with C++ / Windows 10–11 SDK)
-3. **NASM** trong `PATH` để bật SIMD x86_64 cho OpenH264 (`winget install NASM.NASM`)
+1. Giải nén toàn bộ thư mục gói alpha (giữ `fastdesk-host.exe`, `fastdesk-client.exe` và `config.local.toml` cùng một thư mục).
+2. Cài đặt **Microsoft Visual C++ Redistributable 2015–2022 (x64)** nếu máy Windows sạch chưa có.
+3. *(Tùy chọn cho Host dùng Gamepad)*: Cài driver **ViGEmBus** trên máy Host để bật tay cầm Xbox 360 ảo.
+4. *(Tùy chọn cho Host cần điều khiển cửa sổ Admin)*: Mở PowerShell bằng **Run as Administrator** tại thư mục giải nén và chạy:
+   ```powershell
+   .\scripts\install-service.ps1
+   ```
+   Gỡ service bất kỳ lúc nào bằng:
+   ```powershell
+   .\scripts\uninstall-service.ps1
+   ```
 
-### Build & Kiểm thử
+#### Dành cho lập trình viên build từ mã nguồn (Windows 10/11 x64)
 
+- Yêu cầu: **Rust stable (`x86_64-pc-windows-msvc`)**, **Visual Studio Build Tools 2022 (C++ / Windows SDK)**, **NASM** trên `PATH` (`winget install NASM.NASM`).
 ```powershell
-# Chạy kiểm tra format, clippy (-D warnings), toàn bộ test và cargo-deny (nếu có)
+# Kiểm tra fmt, clippy (-D warnings) và toàn bộ test
 ./scripts/run-tests.ps1
 
-# Build bản debug
-./scripts/build-windows.ps1
-
-# Build bản release tối ưu (khuyên dùng khi test 30fps)
+# Build bản Release tối ưu
 ./scripts/build-windows.ps1 -Release
 ```
 
-### Hướng dẫn chạy Host & Client
+---
 
-1. **Chạy Loopback / LAN (Chỉ xem màn hình — Mặc định an toàn):**
-   ```powershell
-   # Terminal 1 (Host)
-   .\target\release\fastdesk-host.exe
+### Hướng dẫn sử dụng (UI Flow)
 
-   # Terminal 2 (Client)
-   .\target\release\fastdesk-client.exe
-   ```
-   Nhập `127.0.0.1:9000` (hoặc `<IP-LAN-Host>:9000`) rồi bấm **Connect**.
+1. **Phía Host (Chia sẻ màn hình):**
+   - Mở `fastdesk-host.exe` (hoặc `fastdesk-client.exe` → chọn **Làm Host**).
+   - Ghi lại **Room ID** và **Mã 6 số** (hoặc bật **Cho phép điều khiển** khi muốn người kia thao tác chuột/phím/gamepad).
+   - Nhấn **"Bắt đầu chờ kết nối"**. Khi Client kết nối lần đầu, chọn **"Tin cậy"** nếu muốn cho phép kết nối 1 chạm ở các lần sau.
+   - Có thể bật **"Ẩn màn hình cục bộ"** (`Ctrl + Alt + P` để tắt khẩn cấp) hoặc chọn **"Gửi file"** ngay trong `HostView`.
+2. **Phía Client (Điều khiển từ xa):**
+   - Mở `fastdesk-client.exe` → chọn **Kết nối tới Host**.
+   - **Lần đầu:** Nhập **Room ID** + **Mã 6 số** → nhấn **Kết nối**.
+   - **Các lần sau:** Dùng nút **Kết nối** (1 chạm) hoặc **Đánh thức** (WoL) trong mục **Thiết bị đã tin cậy**.
+   - Trong `StreamView`: dùng **Bật điều khiển** để thao tác chuột/phím/gamepad, nhấn **Gửi file** để gửi file kèm progress bar, hoặc **Ngắt kết nối** để thoát.
 
-2. **Bật điều khiển chuột/bàn phím (`--enable-input`):**
-   Tính năng inject input **MẶC ĐỊNH TẮT** để tránh vòng lặp chuột khi test trên 1 máy. Để cho phép Client điều khiển Host:
-   ```powershell
-   .\target\release\fastdesk-host.exe --enable-input
-   ```
-   > **An toàn khi test 1 máy loopback:** Thu nhỏ cửa sổ Client ở một góc màn hình. Nếu chuột bị chiếm, nhấn `Alt+Tab` quay về Terminal Host và bấm `Ctrl+C` (Host tự động nhả toàn bộ phím đang giữ), hoặc nhấn `Ctrl+Shift+Esc` để đóng `fastdesk-host.exe`.
+---
 
-3. **Mở Windows Firewall khi chạy 2 máy qua LAN:**
-   ```powershell
-   New-NetFirewallRule -DisplayName "FastDesk UDP 9000" -Direction Inbound -Protocol UDP -LocalPort 9000 -Action Allow
-   ```
+### Hạn chế đã biết (Known Limitations — Alpha)
 
-### Cách đọc log `session_metrics`
+- **Chưa kiểm thử diện rộng qua mạng Internet thực tế:** Phần lớn tính năng mới ở Tasks 6c–11 đã pass unit/loopback test và build Release, cần test 2 máy nhiều điều kiện mạng hơn.
+- **Chuột / kéo thả (drag & drop) qua mạng có jitter cao:** Đã cải tổ cơ chế `2000 ms` silence, thứ tự `Move → Button` và Slint `cancel`, nhưng cần bạn bè test thực tế thêm để chốt ổn định hoàn toàn trên nhiều tựa game/ứng dụng.
+- **Wake-on-LAN:** Chỉ hoạt động khi Host và Client ở cùng mạng LAN (hoặc router hỗ trợ directed broadcast), NIC + BIOS/UEFI của máy Host đã bật Wake-on-LAN, và Client đã kết nối thành công ít nhất 1 lần trước đó để đồng bộ MAC.
+- **Gamepad:** Yêu cầu Host có sẵn driver **ViGEmBus**; một số tay cầm đặc thù có thể cần chế độ tương thích XInput/WGI trên Windows.
+- **Privacy Mode & Admin/UAC Service:** `WDA_EXCLUDEFROMCAPTURE` trên nhiều cấu hình GPU/Windows khác nhau và hành vi `FastDeskService` khi gặp UAC Secure Desktop mới được kiểm thử mức unit/pipe/desktop API, cần xác minh thực tế 2 máy với quyền Administrator.
+- **UAC Secure Desktop:** Khi hộp thoại UAC hiện lên trên `Winlogon`, Windows chặn hoàn toàn `SendInput` từ mọi ứng dụng thông thường — bắt buộc người ngồi tại máy Host xác nhận thủ công.
 
-Mỗi 30 giây trong phiên kết nối, cả Host và Client sẽ ghi log `session_metrics`:
-- `fps`: Số khung hình gửi/giải mã mỗi giây (~27–30 khi có chuyển động; thấp hơn khi màn hình đứng yên).
-- `rtt_ms`: Độ trễ khứ hồi Ping/Pong UDP tính bằng mili-giây.
-- `bitrate_kbps`: Băng thông luồng H.264 thực tế.
-- `dropped_frames`: Số frame bị bỏ do rớt gói mạng hoặc hàng đợi latest-wins đầy.
-- `ram_mb`: Bộ nhớ Working Set của tiến trình (MiB).
+---
 
-### Lưu ý khi chạy trên máy Windows sạch
+## English
 
-Kết quả `dumpbin /dependents` cho thấy `fastdesk-host.exe` và `fastdesk-client.exe` chỉ phụ thuộc các DLL hệ thống của Windows 10/11 (`dxgi.dll`, `d3d11.dll`, `opengl32.dll`, `ws2_32.dll`, ...) và `VCRUNTIME140.dll`. Máy đích chưa cài Visual Studio cần cài **Microsoft Visual C++ Redistributable 2015–2022 (x64)**.
+Native Windows remote desktop / PC streaming app built with **Rust + Slint** (no Electron/WebView).
+
+### Features (`v0.1.0-alpha`)
+
+- **WebRTC + LAN UDP Streaming:** DXGI Desktop Duplication capture + D3D11 GPU downscale to `1280x720`, OpenH264 720p30 encode/decode (`1500`–`8000` kbps bitrate sync, RTCP PLI recovery, Direct P2P / Relay telemetry).
+- **Unified Slint Dark UI:** `HomeView` → `HostView` / `ClientView` → `StreamView` with live FPS, Bitrate, RTT, Dropped frames, and RAM metrics.
+- **Low-Latency Input:** `input-unreliable` (16 ms `MouseMove` coalescing + `MouseWheel` + 100 ms `InputHeartbeat`) and `input-reliable` (`MouseButton`, `KeyEvent`, reliable `Move -> Button` ordering, Slint `move/cancel` handling, `2000 ms` silence release).
+- **Trusted Devices (1-Tap Connect):** Ed25519 challenge/signature anti-spoofing + `KeyringTrustStore` persistence with online probing and instant trust revocation.
+- **Wake-on-LAN & Host Privacy Mode:** DTLS-synced Host MAC + 102-byte UDP magic packet wake button; local Host screen blanking using `WDA_EXCLUDEFROMCAPTURE` with `Ctrl+Alt+P` emergency unlock.
+- **Gamepad Support:** Client `gilrs` controller polling (Xbox/PS/HID, analog via unreliable, buttons via reliable) mapped to virtual Xbox 360 controllers on Host via `vigem-client` (requires ViGEmBus driver on Host).
+- **Two-Way Chunked File Transfer:** Dedicated `file-transfer` reliable DataChannel (`16 KiB` chunks, `128 KiB` sliding window, `.part` atomic writes, SHA-256 verification, `StreamView` progress bar + `HostView` receive folder).
+- **Admin Windows & UAC Handling:** Optional `FastDeskService` (`LocalSystem`) + active console `--elevated-worker` + SDDL-secured Named Pipe (`\\.\pipe\fastdesk-elevated-input`), plus `Winlogon` Secure Desktop UAC detection warning the Client.
+
+See [RELEASE_NOTES.md](RELEASE_NOTES.md), [FEEDBACK_TEMPLATE.md](FEEDBACK_TEMPLATE.md), and [scripts/alpha-test-checklist.md](scripts/alpha-test-checklist.md) for testing and release details.
