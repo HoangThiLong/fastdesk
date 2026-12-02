@@ -14,6 +14,7 @@ fastdesk-input = { path = "../../crates/fastdesk-input" }
 fastdesk-network = { path = "../../crates/fastdesk-network" }
 fastdesk-protocol = { path = "../../crates/fastdesk-protocol" }
 fastdesk-ui = { path = "../../crates/fastdesk-ui" }
+gilrs = { workspace = true }
 parking_lot = { workspace = true }
 slint = { workspace = true }
 tokio = { workspace = true }

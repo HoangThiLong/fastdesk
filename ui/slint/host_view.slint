@@ -15,6 +15,8 @@ export component HostView inherits Rectangle {
     in property <string> status-label: "Chưa kết nối";
     in property <string> error-message: "";
     in property <string> host-metrics-text: "";
+    in-out property <string> receive-dir: "";
+    in property <string> file-transfer-status: "";
     in property <bool> trust-prompt-visible: false;
     in property <string> trust-prompt-name: "";
     in property <string> trust-prompt-fingerprint: "";
@@ -25,6 +27,8 @@ export component HostView inherits Rectangle {
     callback copy-code-clicked(string);
     callback allow-control-toggled(bool);
     callback privacy-mode-toggled(bool);
+    callback open-receive-dir-clicked();
+    callback send-file-clicked();
     callback start-host-clicked(string, string, int, bool);
     callback stop-host-clicked();
     callback trust-decision-clicked(bool);
@@ -172,7 +176,7 @@ export component HostView inherits Rectangle {
                         }
 
                         CheckBox {
-                            text: "Cho phép điều khiển (chuột & bàn phím)";
+                            text: "Cho phép điều khiển (chuột, phím & gamepad)";
                             checked <=> root.allow-control;
                             toggled => {
                                 root.allow-control-toggled(self.checked);
@@ -184,6 +188,42 @@ export component HostView inherits Rectangle {
                             checked <=> root.privacy-mode;
                             toggled => {
                                 root.privacy-mode-toggled(self.checked);
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Thư mục nhận file (khi Client gửi file)";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.receive-dir;
+                                    placeholder-text: "Downloads\\FastDesk";
+                                }
+                                Button {
+                                    text: "Mở";
+                                    clicked => {
+                                        root.open-receive-dir-clicked();
+                                    }
+                                }
+                                Button {
+                                    text: "Gửi file";
+                                    enabled: root.host-running && root.status-code == "connected";
+                                    clicked => {
+                                        root.send-file-clicked();
+                                    }
+                                }
+                            }
+                            if root.file-transfer-status != "": Text {
+                                text: root.file-transfer-status;
+                                color: Theme.status-connected;
+                                font-size: 11px;
+                                wrap: word-wrap;
                             }
                         }
 

@@ -27,6 +27,26 @@ pub enum ButtonState {
     Released,
 }
 
+/// Canonical XInput-compatible gamepad buttons (covers Xbox, PlayStation, and generic pads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GamepadButton {
+    South,
+    East,
+    West,
+    North,
+    LeftBumper,
+    RightBumper,
+    LeftThumb,
+    RightThumb,
+    Start,
+    Back,
+    Guide,
+    DPadUp,
+    DPadDown,
+    DPadLeft,
+    DPadRight,
+}
+
 /// Input events sent from client to host over the realtime control channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputEvent {
@@ -47,6 +67,27 @@ pub enum InputEvent {
         virtual_key: u16,
         scan_code: u16,
         state: ButtonState,
+    },
+    /// Snapshot of analog sticks and triggers sent on `input-unreliable`.
+    GamepadAnalog {
+        gamepad_id: u8,
+        left_x: i16,
+        left_y: i16,
+        right_x: i16,
+        right_y: i16,
+        left_trigger: u8,
+        right_trigger: u8,
+    },
+    /// Gamepad digital button transition sent on `input-reliable`.
+    GamepadButton {
+        gamepad_id: u8,
+        button: GamepadButton,
+        state: ButtonState,
+    },
+    /// Notifies Host when a client gamepad slot connects or disconnects (`input-reliable`).
+    GamepadConnected {
+        gamepad_id: u8,
+        connected: bool,
     },
 }
 
@@ -105,6 +146,40 @@ pub enum WireMessage {
     HostNetworkInfo {
         host_device_id: String,
         host_mac: String,
+    },
+    /// Initiates a chunked file transfer over a reliable DataChannel.
+    FileOffer {
+        transfer_id: u64,
+        file_name: String,
+        file_size: u64,
+        sha256_hex: String,
+    },
+    /// Accepts or rejects an incoming `FileOffer`.
+    FileAccept {
+        transfer_id: u64,
+        accepted: bool,
+        reason: Option<String>,
+    },
+    /// Delivers a bounded chunk (`<= 16 KiB`) of file payload at `offset`.
+    FileChunk {
+        transfer_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    /// Flow-control acknowledgment for bytes durably flushed to disk up to `next_offset`.
+    FileAck {
+        transfer_id: u64,
+        next_offset: u64,
+    },
+    /// Finalizes a file transfer with the full SHA-256 hex digest for integrity verification.
+    FileComplete {
+        transfer_id: u64,
+        sha256_hex: String,
+    },
+    /// Cancels or reports failure of an active file transfer.
+    FileCancel {
+        transfer_id: u64,
+        reason: String,
     },
 }
 
@@ -241,6 +316,58 @@ mod tests {
             WireMessage::HostNetworkInfo {
                 host_device_id: "0123456789abcdef0123456789abcdef".into(),
                 host_mac: "AA:BB:CC:DD:EE:FF".into(),
+            },
+            WireMessage::Input(InputEvent::GamepadAnalog {
+                gamepad_id: 0,
+                left_x: -12000,
+                left_y: 24500,
+                right_x: 0,
+                right_y: -32768,
+                left_trigger: 128,
+                right_trigger: 255,
+            }),
+            WireMessage::ReliableInput {
+                seq: 105,
+                event: InputEvent::GamepadButton {
+                    gamepad_id: 0,
+                    button: GamepadButton::South,
+                    state: ButtonState::Pressed,
+                },
+            },
+            WireMessage::ReliableInput {
+                seq: 106,
+                event: InputEvent::GamepadConnected {
+                    gamepad_id: 0,
+                    connected: true,
+                },
+            },
+            WireMessage::FileOffer {
+                transfer_id: 77,
+                file_name: "savegame.zip".into(),
+                file_size: 32768,
+                sha256_hex: "ab".repeat(32),
+            },
+            WireMessage::FileAccept {
+                transfer_id: 77,
+                accepted: true,
+                reason: None,
+            },
+            WireMessage::FileChunk {
+                transfer_id: 77,
+                offset: 0,
+                data: vec![1, 2, 3, 4],
+            },
+            WireMessage::FileAck {
+                transfer_id: 77,
+                next_offset: 16384,
+            },
+            WireMessage::FileComplete {
+                transfer_id: 77,
+                sha256_hex: "ab".repeat(32),
+            },
+            WireMessage::FileCancel {
+                transfer_id: 77,
+                reason: "cancelled by user".into(),
             },
         ];
 

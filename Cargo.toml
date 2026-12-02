@@ -24,6 +24,7 @@ async-trait = "0.1.89"
 bytes = "1.12.2"
 crossbeam-channel = "0.5.17"
 ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+gilrs = "0.11.2"
 hex = "0.4.3"
 keyring = "4.2.0"
 openh264 = "0.9.10"
@@ -41,6 +42,7 @@ tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"]
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+vigem-client = "0.1.4"
 webrtc = { version = "0.21.2", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
 windows = { version = "0.62.2", features = [
@@ -53,7 +55,9 @@ windows = { version = "0.62.2", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

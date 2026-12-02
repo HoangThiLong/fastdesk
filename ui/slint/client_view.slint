@@ -15,6 +15,8 @@ export component ClientView inherits Rectangle {
     in property <[TrustedDeviceRow]> trusted-devices: [];
     in property <bool> is-probing-trusted: false;
     in property <string> wol-notice: "";
+    in property <bool> gamepad-connected: false;
+    in property <string> gamepad-status-text: "Gamepad: Chưa kết nối";
 
     callback back-clicked();
     callback connect-webrtc-clicked(string, string);
@@ -385,25 +387,50 @@ export component ClientView inherits Rectangle {
             HorizontalLayout {
                 padding-left: 14px;
                 padding-right: 14px;
+                alignment: space-between;
                 spacing: 10px;
-                alignment: start;
 
-                Rectangle {
-                    width: 10px;
-                    height: 10px;
-                    border-radius: 5px;
-                    y: (parent.height - self.height) / 2;
-                    background: root.status-code == "connected" ? Theme.status-connected
-                        : root.status-code == "connecting" ? Theme.status-connecting
-                        : root.status-code == "error" ? Theme.status-error
-                        : Theme.status-idle;
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        y: (parent.height - self.height) / 2;
+                        background: root.status-code == "connected" ? Theme.status-connected
+                            : root.status-code == "connecting" ? Theme.status-connecting
+                            : root.status-code == "error" ? Theme.status-error
+                            : Theme.status-idle;
+                    }
+
+                    Text {
+                        text: root.error-message != "" ? root.error-message : root.status-label;
+                        color: root.status-code == "error" ? #FCA5A5 : Theme.text-primary;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
                 }
 
-                Text {
-                    text: root.error-message != "" ? root.error-message : root.status-label;
-                    color: root.status-code == "error" ? #FCA5A5 : Theme.text-primary;
-                    font-size: 13px;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        y: (parent.height - self.height) / 2;
+                        background: root.gamepad-connected ? Theme.status-connected : Theme.status-idle;
+                    }
+
+                    Text {
+                        text: root.gamepad-status-text;
+                        color: root.gamepad-connected ? Theme.status-connected : Theme.text-muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }

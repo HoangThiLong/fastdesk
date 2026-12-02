@@ -24,14 +24,30 @@ impl InputChannelKind {
     }
 }
 
-/// Classifies an [`InputEvent`] into `input-unreliable` (move/wheel) or `input-reliable` (clicks/keys).
+/// Classifies an [`InputEvent`] into `input-unreliable` (move/wheel/analog) or `input-reliable` (clicks/keys/buttons).
 pub fn classify_input_channel(event: &InputEvent) -> InputChannelKind {
     match event {
-        InputEvent::MouseMove { .. } | InputEvent::MouseWheel { .. } => {
-            InputChannelKind::Unreliable
-        }
-        InputEvent::MouseButton { .. } | InputEvent::KeyEvent { .. } => InputChannelKind::Reliable,
+        InputEvent::MouseMove { .. }
+        | InputEvent::MouseWheel { .. }
+        | InputEvent::GamepadAnalog { .. } => InputChannelKind::Unreliable,
+        InputEvent::MouseButton { .. }
+        | InputEvent::KeyEvent { .. }
+        | InputEvent::GamepadButton { .. }
+        | InputEvent::GamepadConnected { .. } => InputChannelKind::Reliable,
     }
+}
+
+/// Returns `true` when `msg` belongs to a chunked file transfer flow.
+pub fn is_file_transfer_message(msg: &WireMessage) -> bool {
+    matches!(
+        msg,
+        WireMessage::FileOffer { .. }
+            | WireMessage::FileAccept { .. }
+            | WireMessage::FileChunk { .. }
+            | WireMessage::FileAck { .. }
+            | WireMessage::FileComplete { .. }
+            | WireMessage::FileCancel { .. }
+    )
 }
 
 /// Classifies a [`WireMessage`] into its target WebRTC DataChannel.
@@ -49,7 +65,13 @@ pub fn classify_wire_message_channel(msg: &WireMessage) -> InputChannelKind {
         | WireMessage::InputAck { .. }
         | WireMessage::SetBitrate { .. }
         | WireMessage::TrustGrant { .. }
-        | WireMessage::HostNetworkInfo { .. } => InputChannelKind::Reliable,
+        | WireMessage::HostNetworkInfo { .. }
+        | WireMessage::FileOffer { .. }
+        | WireMessage::FileAccept { .. }
+        | WireMessage::FileChunk { .. }
+        | WireMessage::FileAck { .. }
+        | WireMessage::FileComplete { .. }
+        | WireMessage::FileCancel { .. } => InputChannelKind::Reliable,
     }
 }
 
@@ -301,5 +323,58 @@ mod tests {
         assert_eq!(tracker.record_seq(11), (3, 0));
         // Seq 13 and 14 lost -> seq 15 arrives
         assert_eq!(tracker.record_seq(15), (4, 2));
+    }
+
+    #[test]
+    fn classifies_gamepad_analog_unreliable_and_buttons_reliable() {
+        use fastdesk_protocol::{ButtonState, GamepadButton};
+
+        let analog = InputEvent::GamepadAnalog {
+            gamepad_id: 0,
+            left_x: 1000,
+            left_y: -2000,
+            right_x: 0,
+            right_y: 0,
+            left_trigger: 10,
+            right_trigger: 20,
+        };
+        assert_eq!(
+            classify_input_channel(&analog),
+            InputChannelKind::Unreliable
+        );
+        assert_eq!(
+            classify_wire_message_channel(&WireMessage::Input(analog)),
+            InputChannelKind::Unreliable
+        );
+
+        let btn = InputEvent::GamepadButton {
+            gamepad_id: 0,
+            button: GamepadButton::South,
+            state: ButtonState::Pressed,
+        };
+        assert_eq!(classify_input_channel(&btn), InputChannelKind::Reliable);
+        assert_eq!(
+            classify_wire_message_channel(&WireMessage::Input(btn)),
+            InputChannelKind::Reliable
+        );
+
+        let conn = InputEvent::GamepadConnected {
+            gamepad_id: 0,
+            connected: true,
+        };
+        assert_eq!(classify_input_channel(&conn), InputChannelKind::Reliable);
+
+        assert!(is_file_transfer_message(&WireMessage::FileChunk {
+            transfer_id: 1,
+            offset: 0,
+            data: vec![1, 2],
+        }));
+        assert_eq!(
+            classify_wire_message_channel(&WireMessage::FileAck {
+                transfer_id: 1,
+                next_offset: 16384
+            }),
+            InputChannelKind::Reliable
+        );
     }
 }

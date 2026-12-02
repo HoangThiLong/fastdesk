@@ -107,6 +107,8 @@ fn main() -> Result<()> {
                 enable_input_flag: None,
                 event_tx: None,
                 trust_decision_rx: None,
+                receive_dir: None,
+                file_send_rx: None,
             })
             .await;
         }

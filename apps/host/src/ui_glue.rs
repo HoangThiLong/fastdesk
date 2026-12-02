@@ -1,7 +1,11 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use fastdesk_core::{pubkey_fingerprint, KeyringTrustStore, TrustStore};
+use fastdesk_core::{
+    default_receive_dir, open_directory_in_explorer, pick_file_dialog, pubkey_fingerprint,
+    KeyringTrustStore, TrustStore,
+};
 use fastdesk_network::{clamp_video_bitrate_bps, NetworkInterfaceInfo};
 use fastdesk_ui::{
     bitrate_kbps_from_index, copy_to_clipboard, format_ui_error, index_from_bitrate_kbps,
@@ -23,6 +27,7 @@ pub struct HostSessionHandle {
     stop_notify: Arc<Notify>,
     enable_input: Arc<AtomicBool>,
     trust_decision_tx: mpsc::UnboundedSender<HostTrustDecision>,
+    file_send_tx: mpsc::UnboundedSender<PathBuf>,
     session_connected: Arc<AtomicBool>,
     curtain: Arc<PrivacyCurtainController>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -35,6 +40,10 @@ impl HostSessionHandle {
 
     pub fn send_trust_decision(&self, decision: HostTrustDecision) {
         let _ = self.trust_decision_tx.send(decision);
+    }
+
+    pub fn send_file(&self, path: PathBuf) {
+        let _ = self.file_send_tx.send(path);
     }
 
     pub fn shutdown(mut self) {
@@ -81,6 +90,7 @@ pub fn wire_host_ui(
     stun_only: bool,
 ) -> Arc<Mutex<Option<HostSessionHandle>>> {
     let active_host: Arc<Mutex<Option<HostSessionHandle>>> = Arc::new(Mutex::new(None));
+    let receive_dir_shared: Arc<Mutex<PathBuf>> = Arc::new(Mutex::new(default_receive_dir()));
     let privacy_desired = Arc::new(AtomicBool::new(false));
     let session_connected = Arc::new(AtomicBool::new(false));
     let weak_esc = window.as_weak();
@@ -100,7 +110,44 @@ pub fn wire_host_ui(
     window.set_host_bitrate_index(index_from_bitrate_kbps(3000));
     window.set_host_allow_control(false);
     window.set_host_privacy_mode(false);
+    window.set_host_receive_dir(receive_dir_shared.lock().display().to_string().into());
+    window.set_host_file_status("".into());
     set_host_trusted_clients_model(window, load_host_trusted_rows());
+
+    let weak_open_dir = window.as_weak();
+    let recv_dir_open = Arc::clone(&receive_dir_shared);
+    window.on_host_open_receive_dir_requested(move || {
+        let target = if let Some(win) = weak_open_dir.upgrade() {
+            let txt = win.get_host_receive_dir().trim().to_string();
+            if txt.is_empty() {
+                default_receive_dir()
+            } else {
+                PathBuf::from(txt)
+            }
+        } else {
+            default_receive_dir()
+        };
+        *recv_dir_open.lock() = target.clone();
+        if let Err(err) = open_directory_in_explorer(&target) {
+            if let Some(win) = weak_open_dir.upgrade() {
+                win.set_error_message(
+                    format_ui_error(&format!("Không mở được thư mục: {err}")).into(),
+                );
+            }
+        }
+    });
+
+    let host_send_file = Arc::clone(&active_host);
+    window.on_host_send_file_requested(move || {
+        let host_ref = Arc::clone(&host_send_file);
+        std::thread::spawn(move || {
+            if let Some(path) = pick_file_dialog("Chọn file gửi tới Client") {
+                if let Some(sess) = host_ref.lock().as_ref() {
+                    sess.send_file(path);
+                }
+            }
+        });
+    });
 
     let weak_priv = window.as_weak();
     let priv_toggle = Arc::clone(&privacy_desired);
@@ -216,9 +263,16 @@ pub fn wire_host_ui(
         let enable_input_flag = Arc::new(AtomicBool::new(allow_control));
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let (trust_tx, trust_rx) = mpsc::unbounded_channel();
+        let (file_send_tx, file_send_rx) = mpsc::unbounded_channel();
+
+        let dir_txt = win.get_host_receive_dir().trim().to_string();
+        if !dir_txt.is_empty() {
+            *receive_dir_shared.lock() = PathBuf::from(dir_txt);
+        }
 
         win.set_host_running(true);
         win.set_host_metrics_text("".into());
+        win.set_host_file_status("".into());
         win.set_host_trust_prompt_visible(false);
         win.set_error_message("".into());
         win.set_status_code("connecting".into());
@@ -236,6 +290,7 @@ pub fn wire_host_ui(
         let priv_handle = Arc::clone(&priv_start);
         let conn_handle = Arc::clone(&conn_start);
         let curtain_handle = Arc::clone(&curtain_start);
+        let recv_dir_bg = Arc::clone(&receive_dir_shared);
 
         let thread = std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -322,6 +377,9 @@ pub fn wire_host_ui(
                                 HostUiEvent::TrustedClientsUpdated => {
                                     set_host_trusted_clients_model(&win, load_host_trusted_rows());
                                 }
+                                HostUiEvent::FileTransferStatus(text) => {
+                                    win.set_host_file_status(text.into());
+                                }
                                 HostUiEvent::Metrics(m) => {
                                     let txt = format!(
                                         "session_metrics (30s): FPS {} · Bitrate {} kbps · Dropped {} · RAM {:.1} MB",
@@ -361,6 +419,8 @@ pub fn wire_host_ui(
                     enable_input_flag: Some(input_bg),
                     event_tx: Some(ev_tx),
                     trust_decision_rx: Some(trust_rx),
+                    receive_dir: Some(recv_dir_bg),
+                    file_send_rx: Some(file_send_rx),
                 })
                 .await;
 
@@ -396,6 +456,7 @@ pub fn wire_host_ui(
             stop_notify,
             enable_input: enable_input_flag,
             trust_decision_tx: trust_tx,
+            file_send_tx,
             session_connected: Arc::clone(&conn_start),
             curtain: Arc::clone(&curtain_start),
             thread: Some(thread),

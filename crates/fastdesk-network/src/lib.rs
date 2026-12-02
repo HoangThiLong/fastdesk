@@ -1,3 +1,4 @@
+pub mod file_transfer;
 pub mod ice_info;
 pub mod lan_udp;
 pub mod packetizer;
@@ -9,6 +10,7 @@ pub mod webrtc_video;
 use fastdesk_protocol::WireMessage;
 use thiserror::Error;
 
+pub use file_transfer::{FileTransferPeer, FileTransferUiUpdate};
 pub use ice_info::{
     classify_candidate_pair, enumerate_network_interfaces, format_diagnostic_ip,
     log_startup_network_interfaces, lookup_interface_for_ip, probe_nat_mapping,
@@ -21,7 +23,7 @@ pub use reassembler::{FrameReassembler, ReassembleStatus};
 pub use signaling::{build_room_ws_url, LocalSignalingServer, SignalingClient};
 pub use webrtc_peer::{
     sign_sdp_fingerprints, verify_sdp_fingerprints, InputChannelStats, WebRtcTransport,
-    DC_INPUT_RELIABLE, DC_INPUT_UNRELIABLE,
+    DC_FILE_TRANSFER, DC_INPUT_RELIABLE, DC_INPUT_UNRELIABLE,
 };
 pub use webrtc_video::{
     clamp_video_bitrate_bps, H264RtpFrameAssembler, H264SamplePreparer, H264VideoSender,

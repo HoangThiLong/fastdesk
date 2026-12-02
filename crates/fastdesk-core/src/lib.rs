@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod config;
+pub mod file_transfer;
 pub mod session;
 pub mod trust_store;
 pub mod wol;
@@ -22,6 +23,12 @@ pub use auth::{
     PairingVerifyResult, TRUST_AUTH_WINDOW_SECS,
 };
 pub use config::{IceTransportPolicy, LocalRuntimeConfig, TurnConfig};
+pub use file_transfer::{
+    compute_file_sha256, default_receive_dir, format_bytes_human, open_directory_in_explorer,
+    pick_file_dialog, sanitize_file_name, unique_destination_path, FileReceiverSession,
+    FileSenderSession, FILE_ACK_STRIDE_BYTES, FILE_CHUNK_SIZE, FILE_WINDOW_BYTES,
+    MAX_TRANSFER_FILE_BYTES,
+};
 pub use session::{
     process_working_set_mb, HeartbeatTracker, LatestQueue, MetricsAggregator, SessionFsm,
     SessionMetrics,

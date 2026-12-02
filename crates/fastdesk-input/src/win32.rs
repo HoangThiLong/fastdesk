@@ -285,6 +285,14 @@ impl Win32InputInjector {
                 }
                 Self::send_key(virtual_key, scan_code, pressed)
             }
+            InputEvent::GamepadAnalog { .. }
+            | InputEvent::GamepadButton { .. }
+            | InputEvent::GamepadConnected { .. } => {
+                // Gamepad state is injected through GamepadInjector (ViGEm), not SendInput,
+                // while still keeping client activity fresh.
+                self.button_guard.touch_activity(now);
+                Ok(())
+            }
         }
     }
 

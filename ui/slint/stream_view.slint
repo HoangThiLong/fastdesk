@@ -14,10 +14,18 @@ export component StreamView inherits Rectangle {
     in property <string> metrics-ram-text: "0.0 MB";
     in property <bool> has-metrics-snapshot: false;
     in property <bool> remote-control-enabled: false;
+    in property <bool> gamepad-connected: false;
+    in property <string> gamepad-status-text: "Gamepad: Chưa kết nối";
+    in property <bool> file-transfer-visible: false;
+    in property <bool> file-transfer-active: false;
+    in property <float> file-transfer-progress: 0.0;
+    in property <string> file-transfer-label: "";
     in property <image> video-frame;
     in property <bool> has-frame: false;
 
     callback toggle-control-clicked();
+    callback send-file-clicked();
+    callback cancel-file-transfer-clicked();
     callback disconnect-clicked();
     callback pointer-moved(float, float, float, float);
     callback pointer-button(int, bool, float, float, float, float);
@@ -114,6 +122,53 @@ export component StreamView inherits Rectangle {
             }
         }
 
+        // File transfer progress bar (shown when sending/receiving/done)
+        if root.file-transfer-visible: Rectangle {
+            height: 36px;
+            background: #101826;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                alignment: space-between;
+
+                Text {
+                    text: root.file-transfer-label;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                Rectangle {
+                    width: 220px;
+                    height: 10px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 5px;
+                    background: #1E293B;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        height: 100%;
+                        width: parent.width * clamp(root.file-transfer-progress, 0.0, 1.0);
+                        border-radius: 5px;
+                        background: root.file-transfer-progress >= 0.999 ? Theme.status-connected : Theme.accent;
+                    }
+                }
+
+                Button {
+                    text: root.file-transfer-active ? "Hủy" : "Đóng";
+                    clicked => {
+                        root.cancel-file-transfer-clicked();
+                    }
+                }
+            }
+        }
+
         // Bottom metrics & action bar
         Rectangle {
             background: Theme.elevated;
@@ -174,6 +229,33 @@ export component StreamView inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
+
+                    if root.gamepad-connected: Rectangle {
+                        height: 24px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 12px;
+                        background: #132A22;
+                        border-width: 1px;
+                        border-color: Theme.status-connected;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: "🎮 " + root.gamepad-status-text;
+                                color: #A7F3D0;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Button {
+                        text: root.file-transfer-active ? "Đang gửi..." : "Gửi file";
+                        enabled: !root.file-transfer-active;
+                        clicked => {
+                            root.send-file-clicked();
+                        }
+                    }
 
                     Button {
                         text: root.remote-control-enabled ? "Đang bật điều khiển" : "Bật điều khiển";

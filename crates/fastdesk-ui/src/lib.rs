@@ -130,6 +130,10 @@ pub fn apply_session_state(window: &MainWindow, state: &SessionState) {
             window.set_metrics_dropped(0);
             window.set_metrics_ram_text(format!("{:.1} MB", process_working_set_mb()).into());
             window.set_has_metrics_snapshot(false);
+            window.set_file_transfer_visible(false);
+            window.set_file_transfer_active(false);
+            window.set_file_transfer_progress(0.0);
+            window.set_file_transfer_label("".into());
         }
         SessionState::Connecting => {
             window.set_status_code("connecting".into());

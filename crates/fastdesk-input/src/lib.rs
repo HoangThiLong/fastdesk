@@ -1,4 +1,5 @@
 pub mod coalesce;
+pub mod gamepad;
 pub mod keymap;
 pub mod win32;
 
@@ -6,8 +7,13 @@ use fastdesk_protocol::InputEvent;
 use thiserror::Error;
 
 pub use coalesce::{
-    classify_input_channel, classify_wire_message_channel, InputChannelKind, MouseMoveCoalescer,
-    UnreliableLossTracker, INPUT_HEARTBEAT_INTERVAL, MOUSE_COALESCE_INTERVAL,
+    classify_input_channel, classify_wire_message_channel, is_file_transfer_message,
+    InputChannelKind, MouseMoveCoalescer, UnreliableLossTracker, INPUT_HEARTBEAT_INTERVAL,
+    MOUSE_COALESCE_INTERVAL,
+};
+pub use gamepad::{
+    apply_stick_deadzone, GamepadBackend, GamepadInjector, GamepadSnapshot, ViGEmBackend,
+    MAX_GAMEPADS,
 };
 pub use keymap::{is_extended_vk, slint_key_to_vk, vk_to_scancode};
 pub use win32::{

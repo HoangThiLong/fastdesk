@@ -1,5 +1,8 @@
+mod gamepad;
+
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,18 +11,18 @@ use anyhow::Result;
 use fastdesk_codec::{DecodedFrame, OpenH264Decoder, VideoDecoder};
 use fastdesk_core::{
     build_trusted_auth_token, current_unix_secs, init_tracing, load_or_create_persistent_identity,
-    local_device_name, parse_mac_address, pubkey_fingerprint, send_wol_magic_packet,
-    verify_device_id_matches_pubkey, verify_probe_response_payload, ClientTrustStore,
-    DeviceIdentity, HeartbeatTracker, KeyringTrustStore, LatestQueue, LocalRuntimeConfig,
-    MetricsAggregator, SessionState, TrustedHost,
+    local_device_name, parse_mac_address, pick_file_dialog, pubkey_fingerprint,
+    send_wol_magic_packet, verify_device_id_matches_pubkey, verify_probe_response_payload,
+    ClientTrustStore, DeviceIdentity, HeartbeatTracker, KeyringTrustStore, LatestQueue,
+    LocalRuntimeConfig, MetricsAggregator, SessionState, TrustedHost,
 };
 use fastdesk_host::ui_glue::wire_host_ui;
 use fastdesk_input::slint_key_to_vk;
 use fastdesk_network::{
     build_room_ws_url, clamp_video_bitrate_bps, enumerate_network_interfaces,
     log_startup_network_interfaces, probe_nat_mapping, select_ice_bind_addrs, ConnectionMode,
-    FrameReassembler, IncomingPacket, LanUdpTransport, ReassembleStatus, SessionTransport,
-    SignalingClient, WebRtcTransport, MAX_UDP_DATAGRAM_BYTES,
+    FileTransferPeer, FileTransferUiUpdate, FrameReassembler, IncomingPacket, LanUdpTransport,
+    ReassembleStatus, SessionTransport, SignalingClient, WebRtcTransport, MAX_UDP_DATAGRAM_BYTES,
 };
 use fastdesk_protocol::{
     map_client_pos_to_video_norm, ButtonState, InputEvent, MouseButton, SignalingMessage,
@@ -74,6 +77,8 @@ enum ClientInputItem {
         pos: Option<(u16, u16)>,
     },
     Key(InputEvent),
+    GamepadUnreliable(InputEvent),
+    RawReliable(InputEvent),
 }
 
 fn client_button_idx(button: MouseButton) -> usize {
@@ -193,6 +198,32 @@ impl InputSender {
         self.input_notify.notify_one();
     }
 
+    fn send_gamepad_unreliable(&self, event: InputEvent) {
+        {
+            let mut q = self.ordered_queue.lock();
+            if let Some(ClientInputItem::GamepadUnreliable(prev)) = q.back_mut() {
+                *prev = event;
+            } else {
+                if q.len() >= 64 {
+                    q.pop_front();
+                }
+                q.push_back(ClientInputItem::GamepadUnreliable(event));
+            }
+        }
+        self.input_notify.notify_one();
+    }
+
+    fn send_raw_reliable(&self, event: InputEvent) {
+        {
+            let mut q = self.ordered_queue.lock();
+            if q.len() >= 64 {
+                q.pop_front();
+            }
+            q.push_back(ClientInputItem::RawReliable(event));
+        }
+        self.input_notify.notify_one();
+    }
+
     fn send_wheel(&self, dx: i16, dy: i16) {
         {
             let mut q = self.ordered_queue.lock();
@@ -232,9 +263,27 @@ impl InputSender {
     }
 }
 
+enum ClientFileCmd {
+    SendFile(PathBuf),
+    Cancel,
+}
+
+fn apply_file_transfer_ui(weak_window: &Weak<MainWindow>, ui: FileTransferUiUpdate) {
+    let w = weak_window.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(win) = w.upgrade() {
+            win.set_file_transfer_visible(ui.visible);
+            win.set_file_transfer_active(ui.active);
+            win.set_file_transfer_progress(ui.progress);
+            win.set_file_transfer_label(ui.label.into());
+        }
+    });
+}
+
 struct ClientSessionHandle {
     stop: Arc<AtomicBool>,
     input_sender: InputSender,
+    file_tx: tokio::sync::mpsc::UnboundedSender<ClientFileCmd>,
     runtime_thread: Option<std::thread::JoinHandle<()>>,
     decode_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -425,6 +474,7 @@ fn start_client_session(
     let (tx_wake_dec, rx_wake_dec) = crossbeam_channel::bounded::<()>(1);
     let (tx_to_ui, rx_from_dec) = crossbeam_channel::bounded::<DecodedFrame>(2);
     let (tx_recycle, rx_recycle) = crossbeam_channel::bounded::<DecodedFrame>(3);
+    let (file_tx, file_rx) = tokio::sync::mpsc::unbounded_channel();
     let input_sender = InputSender::new();
 
     for _ in 0..2 {
@@ -567,6 +617,7 @@ fn start_client_session(
                         tx_wake_dec,
                         rtt_atomic,
                         dropped_net,
+                        file_rx,
                     )
                     .await;
                 }
@@ -595,6 +646,7 @@ fn start_client_session(
                         rtt_atomic,
                         dropped_net,
                         online_cache,
+                        file_rx,
                     )
                     .await;
                 }
@@ -605,6 +657,7 @@ fn start_client_session(
     ClientSessionHandle {
         stop,
         input_sender,
+        file_tx,
         runtime_thread: Some(runtime_thread),
         decode_thread: Some(decode_thread),
     }
@@ -620,6 +673,7 @@ async fn run_lan_udp_client_loop(
     tx_wake_dec: crossbeam_channel::Sender<()>,
     rtt_atomic: Arc<AtomicU32>,
     dropped_net: Arc<std::sync::atomic::AtomicU64>,
+    mut file_rx: tokio::sync::mpsc::UnboundedReceiver<ClientFileCmd>,
 ) {
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
     let transport = match LanUdpTransport::bind(bind_addr, Some(target_addr)).await {
@@ -701,9 +755,39 @@ async fn run_lan_udp_client_loop(
     let mut heartbeat = HeartbeatTracker::new(Duration::from_millis(3500));
     let mut metrics = MetricsAggregator::new();
     let mut last_keyframe_req = Instant::now() - Duration::from_secs(2);
+    let mut file_peer = FileTransferPeer::default();
 
     while !stop_net.load(Ordering::Relaxed) {
         tokio::select! {
+            maybe_cmd = file_rx.recv() => {
+                if let Some(cmd) = maybe_cmd {
+                    match cmd {
+                        ClientFileCmd::SendFile(path) => match file_peer.start_send(&path) {
+                            Ok((msgs, ui)) => {
+                                apply_file_transfer_ui(&weak_window, ui);
+                                for m in msgs {
+                                    let _ = transport.send_control(&m).await;
+                                }
+                            }
+                            Err(err) => {
+                                apply_file_transfer_ui(&weak_window, FileTransferUiUpdate {
+                                    visible: true,
+                                    active: false,
+                                    progress: 0.0,
+                                    label: format!("Không thể gửi file: {err}"),
+                                });
+                            }
+                        },
+                        ClientFileCmd::Cancel => {
+                            let (msgs, ui) = file_peer.cancel_active();
+                            apply_file_transfer_ui(&weak_window, ui);
+                            for m in msgs {
+                                let _ = transport.send_control(&m).await;
+                            }
+                        }
+                    }
+                }
+            }
             _ = metrics_interval.tick() => {
                 let drops = dropped_net.swap(0, Ordering::Relaxed);
                 metrics.record_drops(drops);
@@ -755,8 +839,11 @@ async fn run_lan_udp_client_loop(
                             }
                             inp_net.enqueue_lan_reliable(InputEvent::MouseButton { button, state });
                         }
-                        ClientInputItem::Key(ev) => {
+                        ClientInputItem::Key(ev) | ClientInputItem::RawReliable(ev) => {
                             inp_net.enqueue_lan_reliable(ev);
+                        }
+                        ClientInputItem::GamepadUnreliable(ev) => {
+                            let _ = transport.send_control(&WireMessage::Input(ev)).await;
                         }
                     }
                 }
@@ -862,7 +949,16 @@ async fn run_lan_udp_client_loop(
                         });
                         break;
                     }
-                    _ => {}
+                    IncomingPacket::Control(other) => {
+                        if let Some((replies, ui_opt)) = file_peer.handle_message(&other) {
+                            if let Some(ui) = ui_opt {
+                                apply_file_transfer_ui(&weak_window, ui);
+                            }
+                            for r in replies {
+                                let _ = transport.send_control(&r).await;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -889,6 +985,7 @@ async fn run_webrtc_client_loop(
     rtt_atomic: Arc<AtomicU32>,
     dropped_net: Arc<std::sync::atomic::AtomicU64>,
     online_cache: Arc<Mutex<HashMap<String, bool>>>,
+    mut file_rx: tokio::sync::mpsc::UnboundedReceiver<ClientFileCmd>,
 ) {
     let mut runtime_cfg = match LocalRuntimeConfig::load(None) {
         Ok(c) => c,
@@ -1149,6 +1246,7 @@ async fn run_webrtc_client_loop(
     let mut metrics = MetricsAggregator::new();
     let mut prev_transport_drops = 0u64;
     let mut pending_bitrate_kbps = requested_bitrate_kbps;
+    let mut file_peer = FileTransferPeer::default();
     if let Some(kbps) = pending_bitrate_kbps {
         if transport.input_channels_ready()
             && transport
@@ -1175,6 +1273,43 @@ async fn run_webrtc_client_loop(
 
         tokio::select! {
             _ = video_notify.notified() => {}
+            maybe_cmd = file_rx.recv() => {
+                if let Some(cmd) = maybe_cmd {
+                    match cmd {
+                        ClientFileCmd::SendFile(path) => match file_peer.start_send(&path) {
+                            Ok((msgs, ui)) => {
+                                apply_file_transfer_ui(&weak_window, ui);
+                                for m in msgs {
+                                    if let Err(err) = transport.send_control(&m).await {
+                                        apply_file_transfer_ui(&weak_window, FileTransferUiUpdate {
+                                            visible: true,
+                                            active: false,
+                                            progress: 0.0,
+                                            label: format!("Lỗi gửi file: {err}"),
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                apply_file_transfer_ui(&weak_window, FileTransferUiUpdate {
+                                    visible: true,
+                                    active: false,
+                                    progress: 0.0,
+                                    label: format!("Không thể gửi file: {err}"),
+                                });
+                            }
+                        },
+                        ClientFileCmd::Cancel => {
+                            let (msgs, ui) = file_peer.cancel_active();
+                            apply_file_transfer_ui(&weak_window, ui);
+                            for m in msgs {
+                                let _ = transport.send_control(&m).await;
+                            }
+                        }
+                    }
+                }
+            }
             _ = metrics_interval.tick() => {
                 let drops = dropped_net.swap(0, Ordering::Relaxed);
                 let total_t_drops = transport.video_dropped_frames();
@@ -1223,8 +1358,14 @@ async fn run_webrtc_client_loop(
                             // no 40ms PendingReliable retry needed over WebRTC SCTP reliable stream.
                             let _ = transport.send_mouse_button_at(button, state, pos).await;
                         }
-                        ClientInputItem::Key(ev) => {
+                        ClientInputItem::Key(ev) | ClientInputItem::GamepadUnreliable(ev) => {
                             let _ = transport.send_control(&WireMessage::Input(ev)).await;
+                        }
+                        ClientInputItem::RawReliable(event) => {
+                            let seq = inp_net.next_seq.fetch_add(1, Ordering::Relaxed);
+                            let _ = transport
+                                .send_control(&WireMessage::ReliableInput { seq, event })
+                                .await;
                         }
                     }
                 }
@@ -1358,7 +1499,19 @@ async fn run_webrtc_client_loop(
                         });
                         break;
                     }
-                    _ => {}
+                    other => {
+                        if let Some((replies, ui_opt)) = file_peer.handle_message(&other) {
+                            if let Some(ui) = ui_opt {
+                                apply_file_transfer_ui(&weak_window, ui);
+                            }
+                            for r in replies {
+                                if let Err(err) = transport.send_control(&r).await {
+                                    tracing::warn!(session_id, event = "client_file_send_error", error = %err, "Failed sending file message");
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1475,6 +1628,7 @@ fn main() -> Result<()> {
     window.set_active_page("home".into());
     window.set_can_go_home(true);
     window.set_remote_control_enabled(cli_enable_input);
+    let remote_control_shared = Arc::new(AtomicBool::new(cli_enable_input));
     apply_session_state(&window, &SessionState::Disconnected);
 
     let active_host = wire_host_ui(
@@ -1736,15 +1890,46 @@ fn main() -> Result<()> {
 
     let weak_toggle_ctl = window.as_weak();
     let sess_toggle_ctl = Arc::clone(&active_session);
+    let ctl_flag_toggle = Arc::clone(&remote_control_shared);
     window.on_toggle_control_requested(move || {
         if let Some(win) = weak_toggle_ctl.upgrade() {
             let next = !win.get_remote_control_enabled();
+            ctl_flag_toggle.store(next, Ordering::Release);
             if !next {
                 if let Some(sess) = sess_toggle_ctl.lock().as_ref() {
                     sess.input_sender.release_held_buttons();
                 }
             }
             win.set_remote_control_enabled(next);
+        }
+    });
+
+    let sess_send_file = Arc::clone(&active_session);
+    window.on_send_file_requested(move || {
+        let sess_ref = Arc::clone(&sess_send_file);
+        std::thread::spawn(move || {
+            if let Some(path) = pick_file_dialog("Chọn file gửi tới Host") {
+                if let Some(sess) = sess_ref.lock().as_ref() {
+                    let _ = sess.file_tx.send(ClientFileCmd::SendFile(path));
+                }
+            }
+        });
+    });
+
+    let weak_cancel_file = window.as_weak();
+    let sess_cancel_file = Arc::clone(&active_session);
+    window.on_cancel_file_transfer_requested(move || {
+        let Some(win) = weak_cancel_file.upgrade() else {
+            return;
+        };
+        if win.get_file_transfer_active() {
+            if let Some(sess) = sess_cancel_file.lock().as_ref() {
+                let _ = sess.file_tx.send(ClientFileCmd::Cancel);
+            }
+        } else {
+            win.set_file_transfer_visible(false);
+            win.set_file_transfer_label("".into());
+            win.set_file_transfer_progress(0.0);
         }
     });
 
@@ -1855,8 +2040,44 @@ fn main() -> Result<()> {
         }
     });
 
+    struct ClientGamepadSink {
+        active_session: Arc<Mutex<Option<ClientSessionHandle>>>,
+        remote_control_enabled: Arc<AtomicBool>,
+    }
+
+    impl gamepad::GamepadEventSink for ClientGamepadSink {
+        fn is_forwarding_enabled(&self) -> bool {
+            self.remote_control_enabled.load(Ordering::Acquire)
+                && self.active_session.lock().is_some()
+        }
+
+        fn send_reliable(&self, event: InputEvent) {
+            if let Some(sess) = self.active_session.lock().as_ref() {
+                sess.input_sender.send_raw_reliable(event);
+            }
+        }
+
+        fn send_unreliable(&self, event: InputEvent) {
+            if let Some(sess) = self.active_session.lock().as_ref() {
+                sess.input_sender.send_gamepad_unreliable(event);
+            }
+        }
+    }
+
+    let gamepad_stop = Arc::new(AtomicBool::new(false));
+    let gamepad_thread = gamepad::spawn_gamepad_poller(
+        Arc::clone(&gamepad_stop),
+        window.as_weak(),
+        ClientGamepadSink {
+            active_session: Arc::clone(&active_session),
+            remote_control_enabled: Arc::clone(&remote_control_shared),
+        },
+    );
+
     window.run()?;
 
+    gamepad_stop.store(true, Ordering::Relaxed);
+    let _ = gamepad_thread.join();
     if let Some(old) = active_session.lock().take() {
         old.shutdown();
     }

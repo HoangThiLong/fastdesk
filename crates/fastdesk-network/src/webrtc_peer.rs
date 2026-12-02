@@ -11,8 +11,8 @@ use fastdesk_core::{
     LatestQueue, LocalRuntimeConfig,
 };
 use fastdesk_input::{
-    classify_wire_message_channel, InputChannelKind, MouseButtonGuard, MouseMoveCoalescer,
-    UnreliableLossTracker, INPUT_HEARTBEAT_INTERVAL, MOUSE_COALESCE_INTERVAL,
+    classify_wire_message_channel, is_file_transfer_message, InputChannelKind, MouseButtonGuard,
+    MouseMoveCoalescer, UnreliableLossTracker, INPUT_HEARTBEAT_INTERVAL, MOUSE_COALESCE_INTERVAL,
 };
 use fastdesk_protocol::{
     decode_message, encode_message, ButtonState, InputEvent, MouseButton, SignalingMessage,
@@ -51,6 +51,7 @@ use crate::{NetworkError, SessionTransport, SignalingClient, TransportStats};
 
 pub const DC_INPUT_UNRELIABLE: &str = "input-unreliable";
 pub const DC_INPUT_RELIABLE: &str = "input-reliable";
+pub const DC_FILE_TRANSFER: &str = "file-transfer";
 
 /// Snapshot of packet counts, 16 ms mouse coalescing, and heartbeat loss across input DataChannels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -124,6 +125,9 @@ fn wire_message_kind_label(msg: &WireMessage) -> &'static str {
         WireMessage::Input(InputEvent::MouseWheel { .. }) => "MouseWheel",
         WireMessage::Input(InputEvent::MouseButton { .. }) => "MouseButton",
         WireMessage::Input(InputEvent::KeyEvent { .. }) => "KeyEvent",
+        WireMessage::Input(InputEvent::GamepadAnalog { .. }) => "GamepadAnalog",
+        WireMessage::Input(InputEvent::GamepadButton { .. }) => "GamepadButton",
+        WireMessage::Input(InputEvent::GamepadConnected { .. }) => "GamepadConnected",
         WireMessage::ReliableInput {
             event: InputEvent::MouseButton { .. },
             ..
@@ -132,6 +136,14 @@ fn wire_message_kind_label(msg: &WireMessage) -> &'static str {
             event: InputEvent::KeyEvent { .. },
             ..
         } => "ReliableKeyEvent",
+        WireMessage::ReliableInput {
+            event: InputEvent::GamepadButton { .. },
+            ..
+        } => "ReliableGamepadButton",
+        WireMessage::ReliableInput {
+            event: InputEvent::GamepadConnected { .. },
+            ..
+        } => "ReliableGamepadConnected",
         WireMessage::ReliableInput { .. } => "ReliableInput",
         WireMessage::InputHeartbeat { .. } => "InputHeartbeat",
         WireMessage::InputAck { .. } => "InputAck",
@@ -141,6 +153,12 @@ fn wire_message_kind_label(msg: &WireMessage) -> &'static str {
         WireMessage::SetBitrate { .. } => "SetBitrate",
         WireMessage::TrustGrant { .. } => "TrustGrant",
         WireMessage::HostNetworkInfo { .. } => "HostNetworkInfo",
+        WireMessage::FileOffer { .. } => "FileOffer",
+        WireMessage::FileAccept { .. } => "FileAccept",
+        WireMessage::FileChunk { .. } => "FileChunk",
+        WireMessage::FileAck { .. } => "FileAck",
+        WireMessage::FileComplete { .. } => "FileComplete",
+        WireMessage::FileCancel { .. } => "FileCancel",
         WireMessage::Disconnect => "Disconnect",
         WireMessage::Hello { .. } => "Hello",
         WireMessage::HelloAck { .. } => "HelloAck",
@@ -247,6 +265,7 @@ struct PeerEvents {
     gather_tx: mpsc::UnboundedSender<RTCIceGatheringState>,
     dc_unreliable: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
     dc_reliable: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
+    dc_file: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
     input_state: Arc<InputChannelState>,
     incoming_tx: mpsc::Sender<WireMessage>,
     remote_video_track: Arc<Mutex<Option<Arc<dyn TrackRemote>>>>,
@@ -430,13 +449,13 @@ fn spawn_dc_poll_loop(
                             Arc::clone(&slot),
                             Arc::clone(&input_state),
                         );
-                    } else {
+                    } else if label == DC_INPUT_RELIABLE {
                         tracing::info!(
                             session_id = "input",
                             event = "input_channel_ready",
                             channel = DC_INPUT_RELIABLE,
                             policy = "ordered,reliable",
-                            events = "MouseButton,KeyEvent,Control",
+                            events = "MouseButton,KeyEvent,GamepadButton,Control",
                             button_silence_timeout_ms = 2000,
                             "WebRTC reliable input DataChannel open"
                         );
@@ -445,6 +464,14 @@ fn spawn_dc_poll_loop(
                             Arc::clone(&slot),
                             Arc::clone(&input_state),
                             incoming_tx.clone(),
+                        );
+                    } else {
+                        tracing::info!(
+                            session_id = "file",
+                            event = "file_channel_ready",
+                            channel = DC_FILE_TRANSFER,
+                            policy = "ordered,reliable",
+                            "WebRTC file-transfer DataChannel open"
                         );
                     }
                 }
@@ -633,6 +660,8 @@ impl PeerConnectionEventHandler for PeerEvents {
             Arc::clone(&self.dc_unreliable)
         } else if label == DC_INPUT_RELIABLE {
             Arc::clone(&self.dc_reliable)
+        } else if label == DC_FILE_TRANSFER {
+            Arc::clone(&self.dc_file)
         } else {
             return;
         };
@@ -729,6 +758,7 @@ pub struct WebRtcTransport {
     pc: Arc<dyn PeerConnection>,
     dc_unreliable: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
     dc_reliable: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
+    dc_file: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
     input_state: Arc<InputChannelState>,
     ice_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<RTCIceCandidateInit>>,
     state_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<RTCPeerConnectionState>>,
@@ -796,10 +826,11 @@ impl WebRtcTransport {
         let (ice_tx, ice_rx) = mpsc::unbounded_channel();
         let (state_tx, state_rx) = mpsc::unbounded_channel();
         let (gather_tx, gather_rx) = mpsc::unbounded_channel();
-        let (incoming_tx, incoming_rx) = mpsc::channel(128);
+        let (incoming_tx, incoming_rx) = mpsc::channel(256);
 
         let dc_unreliable = Arc::new(Mutex::new(None));
         let dc_reliable = Arc::new(Mutex::new(None));
+        let dc_file = Arc::new(Mutex::new(None));
         let input_state = Arc::new(InputChannelState::default());
         let remote_video_track = Arc::new(Mutex::new(None));
         let video_queue = LatestQueue::new(2);
@@ -817,6 +848,7 @@ impl WebRtcTransport {
             gather_tx,
             dc_unreliable: Arc::clone(&dc_unreliable),
             dc_reliable: Arc::clone(&dc_reliable),
+            dc_file: Arc::clone(&dc_file),
             input_state: Arc::clone(&input_state),
             incoming_tx: incoming_tx.clone(),
             remote_video_track: Arc::clone(&remote_video_track),
@@ -855,6 +887,7 @@ impl WebRtcTransport {
             pc,
             dc_unreliable,
             dc_reliable,
+            dc_file,
             input_state,
             ice_rx: tokio::sync::Mutex::new(ice_rx),
             state_rx: tokio::sync::Mutex::new(state_rx),
@@ -990,6 +1023,26 @@ impl WebRtcTransport {
             Arc::clone(&self.runtime),
             rel,
             Arc::clone(&self.dc_reliable),
+            Arc::clone(&self.input_state),
+            self.incoming_tx.clone(),
+        );
+
+        let file_dc = self
+            .pc
+            .create_data_channel(
+                DC_FILE_TRANSFER,
+                Some(RTCDataChannelInit {
+                    ordered: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|e| NetworkError::WebRtc(format!("create file-transfer failed: {e}")))?;
+
+        spawn_dc_poll_loop(
+            Arc::clone(&self.runtime),
+            file_dc,
+            Arc::clone(&self.dc_file),
             Arc::clone(&self.input_state),
             self.incoming_tx.clone(),
         );
@@ -1733,6 +1786,7 @@ impl WebRtcTransport {
     pub async fn close(&self) -> Result<(), NetworkError> {
         *self.dc_unreliable.lock() = None;
         *self.dc_reliable.lock() = None;
+        *self.dc_file.lock() = None;
         self.input_state
             .unreliable_pump_running
             .store(false, Ordering::Release);
@@ -1831,9 +1885,16 @@ impl SessionTransport for WebRtcTransport {
         };
 
         let channel = classify_wire_message_channel(&outbound_msg);
-        let dc_opt = match channel {
-            InputChannelKind::Unreliable => self.dc_unreliable.lock().clone(),
-            InputChannelKind::Reliable => self.dc_reliable.lock().clone(),
+        let dc_opt = if is_file_transfer_message(&outbound_msg) {
+            self.dc_file
+                .lock()
+                .clone()
+                .or_else(|| self.dc_reliable.lock().clone())
+        } else {
+            match channel {
+                InputChannelKind::Unreliable => self.dc_unreliable.lock().clone(),
+                InputChannelKind::Reliable => self.dc_reliable.lock().clone(),
+            }
         };
 
         let Some(dc) = dc_opt else {
