@@ -21,6 +21,7 @@ export component StreamView inherits Rectangle {
     callback disconnect-clicked();
     callback pointer-moved(float, float, float, float);
     callback pointer-button(int, bool, float, float, float, float);
+    callback pointer-cancel();
     callback pointer-scrolled(float, float);
     callback key-input(string, bool);
 
@@ -71,36 +72,34 @@ export component StreamView inherits Rectangle {
                     width: 100%;
                     height: 100%;
 
-                    moved => {
-                        if root.remote-control-enabled {
-                            root.pointer-moved(
-                                self.mouse-x / 1px,
-                                self.mouse-y / 1px,
-                                self.width / 1px,
-                                self.height / 1px
-                            );
-                        }
-                    }
-
                     pointer-event(event) => {
                         if event.kind == PointerEventKind.down {
                             video-focus.focus();
                         }
-                        if root.remote-control-enabled
-                            && (event.kind == PointerEventKind.down || event.kind == PointerEventKind.up)
-                        {
-                            let btn = event.button == PointerEventButton.left ? 0
-                                : event.button == PointerEventButton.right ? 1
-                                : event.button == PointerEventButton.middle ? 2 : -1;
-                            if btn >= 0 {
-                                root.pointer-button(
-                                    btn,
-                                    event.kind == PointerEventKind.down,
+                        if event.kind == PointerEventKind.cancel {
+                            root.pointer-cancel();
+                        } else if root.remote-control-enabled {
+                            if event.kind == PointerEventKind.move {
+                                root.pointer-moved(
                                     self.mouse-x / 1px,
                                     self.mouse-y / 1px,
                                     self.width / 1px,
                                     self.height / 1px
                                 );
+                            } else if event.kind == PointerEventKind.down || event.kind == PointerEventKind.up {
+                                let btn = event.button == PointerEventButton.left ? 0
+                                    : event.button == PointerEventButton.right ? 1
+                                    : event.button == PointerEventButton.middle ? 2 : -1;
+                                if btn >= 0 {
+                                    root.pointer-button(
+                                        btn,
+                                        event.kind == PointerEventKind.down,
+                                        self.mouse-x / 1px,
+                                        self.mouse-y / 1px,
+                                        self.width / 1px,
+                                        self.height / 1px
+                                    );
+                                }
                             }
                         }
                     }

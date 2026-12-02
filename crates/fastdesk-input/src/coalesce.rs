@@ -129,6 +129,11 @@ impl MouseMoveCoalescer {
         self.pending.take()
     }
 
+    /// Resets the 16 ms cooldown so the next `MouseMove` transmits immediately.
+    pub fn reset_cooldown(&mut self) {
+        self.last_flushed_at = None;
+    }
+
     /// Total number of intermediate `MouseMove` events absorbed by coalescing.
     pub fn coalesced_count(&self) -> u64 {
         self.coalesced_merged

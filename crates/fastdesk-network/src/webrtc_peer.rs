@@ -85,6 +85,7 @@ struct InputChannelState {
     hb_seq: AtomicU32,
     unreliable_pump_running: AtomicBool,
     reliable_watchdog_running: AtomicBool,
+    pause_input_heartbeat: AtomicBool,
 }
 
 impl InputChannelState {
@@ -306,7 +307,9 @@ fn spawn_unreliable_pump(
                 }
             }
 
-            if now.saturating_duration_since(last_hb) >= INPUT_HEARTBEAT_INTERVAL {
+            if !input_state.pause_input_heartbeat.load(Ordering::Relaxed)
+                && now.saturating_duration_since(last_hb) >= INPUT_HEARTBEAT_INTERVAL
+            {
                 last_hb = now;
                 let seq = input_state.hb_seq.fetch_add(1, Ordering::Relaxed);
                 let hb = WireMessage::InputHeartbeat { seq };
@@ -356,7 +359,7 @@ fn spawn_reliable_button_watchdog(
     }
 
     runtime.clone().spawn(Box::pin(async move {
-        let mut tick = runtime.interval(Duration::from_millis(20));
+        let mut tick = runtime.interval(Duration::from_millis(50));
 
         loop {
             tick.tick().await;
@@ -368,7 +371,7 @@ fn spawn_reliable_button_watchdog(
                 let mut guard = input_state.button_guard.lock();
                 guard.release_expired(now)
             };
-            for (button, held_ms) in expired {
+            for (button, silent_ms) in expired {
                 input_state
                     .auto_released_buttons
                     .fetch_add(1, Ordering::Relaxed);
@@ -376,9 +379,9 @@ fn spawn_reliable_button_watchdog(
                     session_id = "input",
                     event = "mouse_button_auto_release",
                     button = ?button,
-                    timeout_ms = 200,
-                    held_ms,
-                    "Safety net: auto-released mouse button after 200 ms without Up"
+                    timeout_ms = 2000,
+                    silent_ms,
+                    "Safety net: auto-released mouse button after 2000 ms of complete input silence"
                 );
                 let _ = incoming_tx
                     .send(WireMessage::Input(InputEvent::MouseButton {
@@ -432,7 +435,7 @@ fn spawn_dc_poll_loop(
                             channel = DC_INPUT_RELIABLE,
                             policy = "ordered,reliable",
                             events = "MouseButton,KeyEvent,Control",
-                            button_hold_timeout_ms = 200,
+                            button_silence_timeout_ms = 2000,
                             "WebRTC reliable input DataChannel open"
                         );
                         spawn_reliable_button_watchdog(
@@ -445,8 +448,8 @@ fn spawn_dc_poll_loop(
                 }
                 DataChannelEvent::OnMessage(msg) => {
                     if let Ok(wire) = decode_message(&msg.data) {
+                        let now = rt_pump.now();
                         if let Some((button, state)) = extract_mouse_button(&wire) {
-                            let now = rt_pump.now();
                             let held = {
                                 let mut guard = input_state.button_guard.lock();
                                 guard.on_button(button, state, now);
@@ -461,6 +464,9 @@ fn spawn_dc_poll_loop(
                                 held_buttons = ?held,
                                 "Processed incoming MouseButton event"
                             );
+                        } else {
+                            // Refresh silence watchdog on any live activity (InputHeartbeat, MouseMove, Wheel, Key, Ping).
+                            input_state.button_guard.lock().touch_activity(now);
                         }
 
                         if label == DC_INPUT_UNRELIABLE {
@@ -1632,7 +1638,62 @@ impl WebRtcTransport {
         self.input_state.snapshot()
     }
 
-    async fn flush_move_on_unreliable(
+    /// Toggles periodic `InputHeartbeat` transmission (intended for silence timeout tests).
+    pub fn set_input_heartbeat_paused(&self, paused: bool) {
+        self.input_state
+            .pause_input_heartbeat
+            .store(paused, Ordering::Release);
+    }
+
+    /// Sends a `MouseButton` event together with its exact pointer coordinate `(x_norm, y_norm)`
+    /// sequentially over `input-reliable` so the click/release cannot race ahead of `input-unreliable`.
+    pub async fn send_mouse_button_at(
+        &self,
+        button: MouseButton,
+        state: ButtonState,
+        pos: Option<(u16, u16)>,
+    ) -> Result<(), NetworkError> {
+        let now = self.runtime.now();
+        let buffered = {
+            let mut coalescer = self.input_state.coalescer.lock();
+            coalescer.force_flush(now)
+        };
+        let resolved_pos = pos.or(buffered);
+        self.flush_move_on_reliable(resolved_pos, "MouseMoveWithButtonReliable")
+            .await?;
+
+        let rel_dc = self
+            .dc_reliable
+            .lock()
+            .clone()
+            .ok_or(NetworkError::Closed)?;
+        let msg = WireMessage::Input(InputEvent::MouseButton { button, state });
+        let payload = encode_message(&msg)?;
+        rel_dc
+            .send(BytesMut::from(payload.as_slice()))
+            .await
+            .map_err(|e| NetworkError::WebRtc(format!("DataChannel send failed: {e}")))?;
+
+        let tx_total = self
+            .input_state
+            .reliable_tx_packets
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        tracing::debug!(
+            session_id = "input",
+            event = "input_packet_tx",
+            channel = DC_INPUT_RELIABLE,
+            kind = wire_message_kind_label(&msg),
+            tx_total,
+            "Sent MouseButton over reliable DataChannel"
+        );
+        if state == ButtonState::Released {
+            self.input_state.coalescer.lock().reset_cooldown();
+        }
+        Ok(())
+    }
+
+    async fn flush_move_on_reliable(
         &self,
         pos: Option<(u16, u16)>,
         kind: &'static str,
@@ -1640,29 +1701,29 @@ impl WebRtcTransport {
         let Some((x_norm, y_norm)) = pos else {
             return Ok(());
         };
-        let unrel_dc_opt = self.dc_unreliable.lock().clone();
-        if let Some(unrel_dc) = unrel_dc_opt {
+        let rel_dc_opt = self.dc_reliable.lock().clone();
+        if let Some(rel_dc) = rel_dc_opt {
             let move_msg = WireMessage::Input(InputEvent::MouseMove { x_norm, y_norm });
             let payload = encode_message(&move_msg)?;
-            if unrel_dc
+            rel_dc
                 .send(BytesMut::from(payload.as_slice()))
                 .await
-                .is_ok()
-            {
-                let tx_total = self
-                    .input_state
-                    .unreliable_tx_packets
-                    .fetch_add(1, Ordering::Relaxed)
-                    + 1;
-                tracing::debug!(
-                    session_id = "input",
-                    event = "input_packet_tx",
-                    channel = DC_INPUT_UNRELIABLE,
-                    kind,
-                    tx_total,
-                    "Flushed coalesced MouseMove over unreliable DataChannel"
-                );
-            }
+                .map_err(|e| {
+                    NetworkError::WebRtc(format!("DataChannel reliable move flush failed: {e}"))
+                })?;
+            let tx_total = self
+                .input_state
+                .reliable_tx_packets
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            tracing::debug!(
+                session_id = "input",
+                event = "input_packet_tx",
+                channel = DC_INPUT_RELIABLE,
+                kind,
+                tx_total,
+                "Flushed pre-button MouseMove over reliable DataChannel for strict ordering"
+            );
         }
         Ok(())
     }
@@ -1725,13 +1786,14 @@ impl SessionTransport for WebRtcTransport {
         let now = self.runtime.now();
         let button_event = extract_mouse_button(msg);
 
-        // Flush any buffered MouseMove BEFORE any MouseButton (Down or Up) so click/release lands accurately.
+        // Flush any buffered MouseMove over input-reliable BEFORE MouseButton so cursor position
+        // and Down/Up share the exact same ordered SCTP stream without cross-channel reordering.
         if button_event.is_some() {
             let pending = {
                 let mut coalescer = self.input_state.coalescer.lock();
                 coalescer.force_flush(now)
             };
-            self.flush_move_on_unreliable(pending, "MouseMovePreButtonFlush")
+            self.flush_move_on_reliable(pending, "MouseMovePreButtonReliableFlush")
                 .await?;
         }
 
@@ -1815,8 +1877,8 @@ impl SessionTransport for WebRtcTransport {
             "Sent input/control message over WebRTC DataChannel"
         );
 
-        // Flush any buffered MouseMove AFTER MouseButton::Released and reset the 16 ms cooldown
-        // so post-release pointer movement transmits immediately without delay.
+        // Reset the 16 ms cooldown after MouseButton::Released so the next post-release
+        // MouseMove transmits with 0 ms delay (no unreliable flush needed after reliable release).
         if let Some((button, ButtonState::Released)) = button_event {
             tracing::debug!(
                 session_id = "input",
@@ -1825,12 +1887,7 @@ impl SessionTransport for WebRtcTransport {
                 button = ?button,
                 "Sent MouseButton::Up over reliable DataChannel"
             );
-            let post_pending = {
-                let mut coalescer = self.input_state.coalescer.lock();
-                coalescer.flush_and_reset_after_release()
-            };
-            self.flush_move_on_unreliable(post_pending, "MouseMovePostReleaseFlush")
-                .await?;
+            self.input_state.coalescer.lock().reset_cooldown();
         }
         Ok(())
     }

@@ -444,6 +444,9 @@ pub async fn run_host_server(
 
                         let session_id = next_session_id;
                         next_session_id = next_session_id.wrapping_add(1);
+                        seen_seqs.fill(0);
+                        seen_cursor = 0;
+                        let _ = injector.release_all();
                         transport.set_peer(Some(from)).await;
 
                         if let Err(err) = transport
@@ -732,8 +735,6 @@ pub async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
     let _keep_relay_alive = &local_relay;
     let host_identity = DeviceIdentity::generate();
     let mut injector = Win32InputInjector::new(true);
-    let mut seen_seqs = [0u32; 16];
-    let mut seen_cursor = 0usize;
     let mut next_session_id = 1u64;
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -964,6 +965,9 @@ pub async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
 
         let session_id = next_session_id;
         next_session_id = next_session_id.wrapping_add(1);
+        let mut seen_seqs = [0u32; 16];
+        let mut seen_cursor = 0usize;
+        let _ = injector.release_all();
         let config = AppConfig::default();
         let video_cfg = VideoConfig {
             width: config.target_width,

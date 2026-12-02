@@ -11,9 +11,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::keymap::{is_extended_vk, vk_to_scancode};
 use crate::{InputError, InputInjector};
 
-/// Safety net timeout: automatically releases a held mouse button if `Up` is not received
-/// within 200 ms after `Down`.
-pub const BUTTON_HOLD_TIMEOUT: Duration = Duration::from_millis(200);
+/// Safety net timeout: automatically releases a held mouse button only after 2000 ms of
+/// complete input/heartbeat silence (prevents dropping legitimate long drags).
+pub const BUTTON_SILENCE_TIMEOUT: Duration = Duration::from_millis(2000);
+
+/// Backwards-compatible alias for [`BUTTON_SILENCE_TIMEOUT`].
+pub const BUTTON_HOLD_TIMEOUT: Duration = BUTTON_SILENCE_TIMEOUT;
 
 fn button_index(button: MouseButton) -> usize {
     match button {
@@ -23,17 +26,18 @@ fn button_index(button: MouseButton) -> usize {
     }
 }
 
-/// Tracks held mouse buttons `[Left, Right, Middle]` and enforces the 200 ms safety-net release.
+/// Tracks held mouse buttons `[Left, Right, Middle]` and enforces a 2000 ms silence safety-net release.
 #[derive(Debug)]
 pub struct MouseButtonGuard {
     held: [bool; 3],
     pressed_at: [Option<Instant>; 3],
+    last_activity_at: Option<Instant>,
     timeout: Duration,
 }
 
 impl Default for MouseButtonGuard {
     fn default() -> Self {
-        Self::new(BUTTON_HOLD_TIMEOUT)
+        Self::new(BUTTON_SILENCE_TIMEOUT)
     }
 }
 
@@ -42,6 +46,7 @@ impl MouseButtonGuard {
         Self {
             held: [false; 3],
             pressed_at: [None; 3],
+            last_activity_at: None,
             timeout,
         }
     }
@@ -50,32 +55,54 @@ impl MouseButtonGuard {
         self.held
     }
 
-    pub fn on_button(&mut self, button: MouseButton, state: ButtonState, now: Instant) {
+    /// Records live Client activity (mouse move, wheel, key, button, or `InputHeartbeat`)
+    /// so active drags longer than `timeout` are never auto-released mid-drag.
+    pub fn touch_activity(&mut self, now: Instant) {
+        self.last_activity_at = Some(match self.last_activity_at {
+            Some(prev) => prev.max(now),
+            None => now,
+        });
+    }
+
+    /// Updates button state and returns `true` if `SendInput` should be emitted:
+    /// - For `Pressed`, always marks held and returns `true`.
+    /// - For `Released`, returns `true` ONLY if the button was actually `held == true`
+    ///   to prevent duplicate/redundant `UP` injections.
+    pub fn on_button(&mut self, button: MouseButton, state: ButtonState, now: Instant) -> bool {
+        self.touch_activity(now);
         let idx = button_index(button);
         match state {
             ButtonState::Pressed => {
                 self.held[idx] = true;
                 self.pressed_at[idx] = Some(now);
+                true
             }
             ButtonState::Released => {
+                let was_held = self.held[idx];
                 self.held[idx] = false;
                 self.pressed_at[idx] = None;
+                was_held
             }
         }
     }
 
-    /// Returns and clears any buttons that have remained held for at least `timeout` (200 ms).
+    /// Returns and clears any held buttons only after `timeout` (2000 ms) of complete silence
+    /// across all input and heartbeat channels.
     pub fn release_expired(&mut self, now: Instant) -> Vec<(MouseButton, u64)> {
         let buttons = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
         let mut expired = Vec::new();
         for (idx, btn) in buttons.into_iter().enumerate() {
             if self.held[idx] {
                 if let Some(down_at) = self.pressed_at[idx] {
-                    let held = now.saturating_duration_since(down_at);
-                    if held >= self.timeout {
+                    let ref_time = match self.last_activity_at {
+                        Some(act) => act.max(down_at),
+                        None => down_at,
+                    };
+                    let silent = now.saturating_duration_since(ref_time);
+                    if silent >= self.timeout {
                         self.held[idx] = false;
                         self.pressed_at[idx] = None;
-                        expired.push((btn, held.as_millis() as u64));
+                        expired.push((btn, silent.as_millis() as u64));
                     }
                 }
             }
@@ -123,23 +150,28 @@ impl Win32InputInjector {
         self.button_guard.held_buttons()
     }
 
-    /// Releases any held mouse buttons whose `Down -> Up` interval exceeded `BUTTON_HOLD_TIMEOUT` (200 ms).
+    /// Releases any held mouse buttons after `BUTTON_SILENCE_TIMEOUT` (2000 ms) of complete silence.
     pub fn check_button_timeouts(&mut self, now: Instant) -> usize {
         let expired = self.button_guard.release_expired(now);
         let count = expired.len();
-        for (btn, held_ms) in expired {
+        for (btn, silent_ms) in expired {
             tracing::warn!(
                 session_id = "input",
                 event = "win32_mouse_button_timeout_release",
                 button = ?btn,
-                held_ms,
-                "Auto-releasing held mouse button after 200ms without Up"
+                silent_ms,
+                "Auto-releasing held mouse button after 2000ms of input silence"
             );
             if self.enabled {
                 let _ = Self::send_mouse_button(btn, false);
             }
         }
         count
+    }
+
+    /// Records live Client input/heartbeat activity on the injector's button guard.
+    pub fn record_activity(&mut self, now: Instant) {
+        self.button_guard.touch_activity(now);
     }
 
     /// Injects an `InputEvent` using an explicit timestamp `now` (useful for deterministic timeout checks).
@@ -160,6 +192,7 @@ impl Win32InputInjector {
 
         match *event {
             InputEvent::MouseMove { x_norm, y_norm } => {
+                self.button_guard.touch_activity(now);
                 let input = INPUT {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 {
@@ -177,7 +210,16 @@ impl Win32InputInjector {
             }
             InputEvent::MouseButton { button, state } => {
                 let pressed = state == ButtonState::Pressed;
-                self.button_guard.on_button(button, state, now);
+                let should_inject = self.button_guard.on_button(button, state, now);
+                if !should_inject {
+                    tracing::debug!(
+                        session_id = "input",
+                        event = "win32_mouse_button_up_ignored",
+                        button = ?button,
+                        "Skipped redundant MouseButton::Up because button is not held"
+                    );
+                    return Ok(());
+                }
                 tracing::debug!(
                     session_id = "input",
                     event = if pressed {
@@ -192,6 +234,7 @@ impl Win32InputInjector {
                 Self::send_mouse_button(button, pressed)
             }
             InputEvent::MouseWheel { delta_x, delta_y } => {
+                self.button_guard.touch_activity(now);
                 if delta_y != 0 {
                     let input = INPUT {
                         r#type: INPUT_MOUSE,
@@ -231,6 +274,7 @@ impl Win32InputInjector {
                 scan_code,
                 state,
             } => {
+                self.button_guard.touch_activity(now);
                 let pressed = state == ButtonState::Pressed;
                 if pressed {
                     if !self.held_keys.contains(&virtual_key) && self.held_keys.len() < 32 {
@@ -359,43 +403,63 @@ mod tests {
         let mut guard = MouseButtonGuard::default();
         let t0 = Instant::now();
 
-        guard.on_button(MouseButton::Left, ButtonState::Pressed, t0);
+        assert!(guard.on_button(MouseButton::Left, ButtonState::Pressed, t0));
         assert_eq!(guard.held_buttons(), [true, false, false]);
 
-        guard.on_button(
+        assert!(guard.on_button(
             MouseButton::Left,
             ButtonState::Released,
             t0 + Duration::from_millis(45),
-        );
+        ));
         assert_eq!(guard.held_buttons(), [false, false, false]);
+        // Duplicate Released is rejected so SendInput(UP) is not emitted twice.
+        assert!(!guard.on_button(
+            MouseButton::Left,
+            ButtonState::Released,
+            t0 + Duration::from_millis(60),
+        ));
         assert!(guard
-            .release_expired(t0 + Duration::from_millis(300))
+            .release_expired(t0 + Duration::from_millis(2500))
             .is_empty());
     }
 
     #[test]
-    fn button_guard_auto_releases_after_200ms_and_handles_late_up() {
+    fn button_guard_keeps_long_drag_alive_with_activity_and_releases_after_2000ms_silence() {
         let mut guard = MouseButtonGuard::default();
         let t0 = Instant::now();
 
-        guard.on_button(MouseButton::Left, ButtonState::Pressed, t0);
-        assert!(guard
-            .release_expired(t0 + Duration::from_millis(150))
-            .is_empty());
-        assert_eq!(guard.held_buttons(), [true, false, false]);
+        assert!(guard.on_button(MouseButton::Left, ButtonState::Pressed, t0));
 
-        // At 200 ms+, safety net auto-releases Left button.
-        let expired = guard.release_expired(t0 + Duration::from_millis(200));
+        // Simulate a 3-second active window drag with periodic activity every 100 ms:
+        // button must remain held without premature auto-release!
+        for step in 1..=30u64 {
+            let now = t0 + Duration::from_millis(step * 100);
+            guard.touch_activity(now);
+            assert!(
+                guard.release_expired(now).is_empty(),
+                "active drag must not auto-release at {} ms",
+                step * 100
+            );
+            assert_eq!(guard.held_buttons(), [true, false, false]);
+        }
+
+        let last_act = t0 + Duration::from_millis(3000);
+        assert!(guard
+            .release_expired(last_act + Duration::from_millis(1900))
+            .is_empty());
+
+        // After 2000 ms of complete silence, safety net auto-releases Left button.
+        let expired = guard.release_expired(last_act + Duration::from_millis(2000));
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].0, MouseButton::Left);
         assert_eq!(guard.held_buttons(), [false, false, false]);
 
-        // Late Up arriving at 300 ms stays cleanly reset.
-        guard.on_button(
+        // Late Up arriving afterward returns false (no redundant UP sent) and stays reset.
+        assert!(!guard.on_button(
             MouseButton::Left,
             ButtonState::Released,
-            t0 + Duration::from_millis(300),
-        );
+            last_act + Duration::from_millis(2100),
+        ));
         assert_eq!(guard.held_buttons(), [false, false, false]);
     }
 }

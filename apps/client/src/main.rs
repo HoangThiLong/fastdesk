@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -52,53 +53,177 @@ struct PendingReliable {
     last_sent: Instant,
 }
 
+#[derive(Debug, Clone)]
+enum ClientInputItem {
+    Move {
+        x_norm: u16,
+        y_norm: u16,
+    },
+    Wheel {
+        delta_x: i16,
+        delta_y: i16,
+    },
+    MouseButton {
+        button: MouseButton,
+        state: ButtonState,
+        pos: Option<(u16, u16)>,
+    },
+    Key(InputEvent),
+}
+
+fn client_button_idx(button: MouseButton) -> usize {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+    }
+}
+
 #[derive(Clone)]
 struct InputSender {
-    latest_mouse: Arc<Mutex<Option<(u16, u16)>>>,
-    mouse_notify: Arc<tokio::sync::Notify>,
+    ordered_queue: Arc<Mutex<VecDeque<ClientInputItem>>>,
+    held_buttons: Arc<Mutex<[bool; 3]>>,
+    input_notify: Arc<tokio::sync::Notify>,
     pending_reliable: Arc<Mutex<Vec<PendingReliable>>>,
-    reliable_notify: Arc<tokio::sync::Notify>,
-    wheel_tx: crossbeam_channel::Sender<(i16, i16)>,
     next_seq: Arc<AtomicU32>,
 }
 
 impl InputSender {
-    fn new(wheel_tx: crossbeam_channel::Sender<(i16, i16)>) -> Self {
+    fn new() -> Self {
         Self {
-            latest_mouse: Arc::new(Mutex::new(None)),
-            mouse_notify: Arc::new(tokio::sync::Notify::new()),
+            ordered_queue: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
+            held_buttons: Arc::new(Mutex::new([false; 3])),
+            input_notify: Arc::new(tokio::sync::Notify::new()),
             pending_reliable: Arc::new(Mutex::new(Vec::with_capacity(16))),
-            reliable_notify: Arc::new(tokio::sync::Notify::new()),
-            wheel_tx,
             next_seq: Arc::new(AtomicU32::new(1)),
         }
     }
 
     fn send_mouse_move(&self, x_norm: u16, y_norm: u16) {
-        *self.latest_mouse.lock() = Some((x_norm, y_norm));
-        self.mouse_notify.notify_one();
+        {
+            let mut q = self.ordered_queue.lock();
+            if let Some(ClientInputItem::Move {
+                x_norm: tail_x,
+                y_norm: tail_y,
+            }) = q.back_mut()
+            {
+                *tail_x = x_norm;
+                *tail_y = y_norm;
+            } else {
+                if q.len() >= 64 {
+                    q.pop_front();
+                }
+                q.push_back(ClientInputItem::Move { x_norm, y_norm });
+            }
+        }
+        self.input_notify.notify_one();
     }
 
-    fn send_reliable(&self, event: InputEvent) {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut pending = self.pending_reliable.lock();
-            if pending.len() >= 16 {
-                pending.remove(0);
+    fn send_mouse_button(&self, button: MouseButton, state: ButtonState, pos: Option<(u16, u16)>) {
+        let idx = client_button_idx(button);
+        let should_send = {
+            let mut held = self.held_buttons.lock();
+            match state {
+                ButtonState::Pressed => {
+                    held[idx] = true;
+                    true
+                }
+                ButtonState::Released => {
+                    let was_held = held[idx];
+                    held[idx] = false;
+                    was_held
+                }
             }
-            pending.push(PendingReliable {
-                seq,
-                event,
-                retries_left: 3,
-                last_sent: Instant::now() - Duration::from_millis(100),
-            });
+        };
+        if !should_send {
+            return;
         }
-        self.reliable_notify.notify_one();
+        {
+            let mut q = self.ordered_queue.lock();
+            if q.len() >= 64 {
+                q.pop_front();
+            }
+            q.push_back(ClientInputItem::MouseButton { button, state, pos });
+        }
+        self.input_notify.notify_one();
+    }
+
+    fn release_held_buttons(&self) {
+        let buttons = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
+        let to_release: Vec<MouseButton> = {
+            let mut held = self.held_buttons.lock();
+            let mut out = Vec::new();
+            for (idx, btn) in buttons.into_iter().enumerate() {
+                if held[idx] {
+                    held[idx] = false;
+                    out.push(btn);
+                }
+            }
+            out
+        };
+        if to_release.is_empty() {
+            return;
+        }
+        {
+            let mut q = self.ordered_queue.lock();
+            for button in to_release {
+                q.push_back(ClientInputItem::MouseButton {
+                    button,
+                    state: ButtonState::Released,
+                    pos: None,
+                });
+            }
+        }
+        self.input_notify.notify_one();
+    }
+
+    fn send_key(&self, event: InputEvent) {
+        {
+            let mut q = self.ordered_queue.lock();
+            if q.len() >= 64 {
+                q.pop_front();
+            }
+            q.push_back(ClientInputItem::Key(event));
+        }
+        self.input_notify.notify_one();
     }
 
     fn send_wheel(&self, dx: i16, dy: i16) {
-        let _ = self.wheel_tx.try_send((dx, dy));
-        self.reliable_notify.notify_one();
+        {
+            let mut q = self.ordered_queue.lock();
+            if let Some(ClientInputItem::Wheel { delta_x, delta_y }) = q.back_mut() {
+                *delta_x = delta_x.saturating_add(dx);
+                *delta_y = delta_y.saturating_add(dy);
+            } else {
+                if q.len() >= 64 {
+                    q.pop_front();
+                }
+                q.push_back(ClientInputItem::Wheel {
+                    delta_x: dx,
+                    delta_y: dy,
+                });
+            }
+        }
+        self.input_notify.notify_one();
+    }
+
+    fn drain_ordered(&self) -> Vec<ClientInputItem> {
+        let mut q = self.ordered_queue.lock();
+        q.drain(..).collect()
+    }
+
+    fn enqueue_lan_reliable(&self, event: InputEvent) {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let mut pending = self.pending_reliable.lock();
+        if pending.len() >= 16 {
+            pending.remove(0);
+        }
+        pending.push(PendingReliable {
+            seq,
+            event,
+            retries_left: 3,
+            last_sent: Instant::now() - Duration::from_millis(100),
+        });
     }
 }
 
@@ -111,9 +236,9 @@ struct ClientSessionHandle {
 
 impl ClientSessionHandle {
     fn shutdown(mut self) {
+        self.input_sender.release_held_buttons();
         self.stop.store(true, Ordering::Relaxed);
-        self.input_sender.mouse_notify.notify_waiters();
-        self.input_sender.reliable_notify.notify_waiters();
+        self.input_sender.input_notify.notify_waiters();
         if let Some(h) = self.runtime_thread.take() {
             let _ = h.join();
         }
@@ -133,8 +258,7 @@ fn start_client_session(
     let (tx_wake_dec, rx_wake_dec) = crossbeam_channel::bounded::<()>(1);
     let (tx_to_ui, rx_from_dec) = crossbeam_channel::bounded::<DecodedFrame>(2);
     let (tx_recycle, rx_recycle) = crossbeam_channel::bounded::<DecodedFrame>(3);
-    let (wheel_tx, wheel_rx) = crossbeam_channel::bounded::<(i16, i16)>(8);
-    let input_sender = InputSender::new(wheel_tx);
+    let input_sender = InputSender::new();
 
     for _ in 0..2 {
         let _ = tx_recycle.try_send(DecodedFrame {
@@ -276,7 +400,6 @@ fn start_client_session(
                         tx_wake_dec,
                         rtt_atomic,
                         dropped_net,
-                        wheel_rx,
                     )
                     .await;
                 }
@@ -302,7 +425,6 @@ fn start_client_session(
                         tx_wake_dec,
                         rtt_atomic,
                         dropped_net,
-                        wheel_rx,
                     )
                     .await;
                 }
@@ -328,7 +450,6 @@ async fn run_lan_udp_client_loop(
     tx_wake_dec: crossbeam_channel::Sender<()>,
     rtt_atomic: Arc<AtomicU32>,
     dropped_net: Arc<std::sync::atomic::AtomicU64>,
-    wheel_rx: crossbeam_channel::Receiver<(i16, i16)>,
 ) {
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
     let transport = match LanUdpTransport::bind(bind_addr, Some(target_addr)).await {
@@ -434,22 +555,40 @@ async fn run_lan_udp_client_loop(
                     }
                 });
             }
-            _ = inp_net.mouse_notify.notified() => {
-                let pos = inp_net.latest_mouse.lock().take();
-                if let Some((x_norm, y_norm)) = pos {
-                    let _ = transport
-                        .send_control(&WireMessage::Input(InputEvent::MouseMove { x_norm, y_norm }))
-                        .await;
-                }
-            }
-            _ = inp_net.reliable_notify.notified() => {
-                while let Ok((dx, dy)) = wheel_rx.try_recv() {
-                    let _ = transport
-                        .send_control(&WireMessage::Input(InputEvent::MouseWheel {
-                            delta_x: dx,
-                            delta_y: dy,
-                        }))
-                        .await;
+            _ = inp_net.input_notify.notified() => {
+                for item in inp_net.drain_ordered() {
+                    match item {
+                        ClientInputItem::Move { x_norm, y_norm } => {
+                            let _ = transport
+                                .send_control(&WireMessage::Input(InputEvent::MouseMove {
+                                    x_norm,
+                                    y_norm,
+                                }))
+                                .await;
+                        }
+                        ClientInputItem::Wheel { delta_x, delta_y } => {
+                            let _ = transport
+                                .send_control(&WireMessage::Input(InputEvent::MouseWheel {
+                                    delta_x,
+                                    delta_y,
+                                }))
+                                .await;
+                        }
+                        ClientInputItem::MouseButton { button, state, pos } => {
+                            if let Some((x_norm, y_norm)) = pos {
+                                let _ = transport
+                                    .send_control(&WireMessage::Input(InputEvent::MouseMove {
+                                        x_norm,
+                                        y_norm,
+                                    }))
+                                    .await;
+                            }
+                            inp_net.enqueue_lan_reliable(InputEvent::MouseButton { button, state });
+                        }
+                        ClientInputItem::Key(ev) => {
+                            inp_net.enqueue_lan_reliable(ev);
+                        }
+                    }
                 }
                 let to_send: Vec<(u32, InputEvent)> = {
                     let mut pending = inp_net.pending_reliable.lock();
@@ -578,7 +717,6 @@ async fn run_webrtc_client_loop(
     tx_wake_dec: crossbeam_channel::Sender<()>,
     rtt_atomic: Arc<AtomicU32>,
     dropped_net: Arc<std::sync::atomic::AtomicU64>,
-    wheel_rx: crossbeam_channel::Receiver<(i16, i16)>,
 ) {
     let mut runtime_cfg = match LocalRuntimeConfig::load(None) {
         Ok(c) => c,
@@ -847,41 +985,34 @@ async fn run_webrtc_client_loop(
                     }
                 });
             }
-            _ = inp_net.mouse_notify.notified() => {
-                let pos = inp_net.latest_mouse.lock().take();
-                if let Some((x_norm, y_norm)) = pos {
-                    let _ = transport
-                        .send_control(&WireMessage::Input(InputEvent::MouseMove { x_norm, y_norm }))
-                        .await;
-                }
-            }
-            _ = inp_net.reliable_notify.notified() => {
-                while let Ok((dx, dy)) = wheel_rx.try_recv() {
-                    let _ = transport
-                        .send_control(&WireMessage::Input(InputEvent::MouseWheel {
-                            delta_x: dx,
-                            delta_y: dy,
-                        }))
-                        .await;
-                }
-                let to_send: Vec<(u32, InputEvent)> = {
-                    let mut pending = inp_net.pending_reliable.lock();
-                    let now = Instant::now();
-                    let mut batch = Vec::new();
-                    for item in pending.iter_mut() {
-                        if item.retries_left > 0 && now.duration_since(item.last_sent) >= Duration::from_millis(40) {
-                            item.last_sent = now;
-                            item.retries_left -= 1;
-                            batch.push((item.seq, item.event.clone()));
+            _ = inp_net.input_notify.notified() => {
+                for item in inp_net.drain_ordered() {
+                    match item {
+                        ClientInputItem::Move { x_norm, y_norm } => {
+                            let _ = transport
+                                .send_control(&WireMessage::Input(InputEvent::MouseMove {
+                                    x_norm,
+                                    y_norm,
+                                }))
+                                .await;
+                        }
+                        ClientInputItem::Wheel { delta_x, delta_y } => {
+                            let _ = transport
+                                .send_control(&WireMessage::Input(InputEvent::MouseWheel {
+                                    delta_x,
+                                    delta_y,
+                                }))
+                                .await;
+                        }
+                        ClientInputItem::MouseButton { button, state, pos } => {
+                            // Sent directly over ordered reliable DataChannel with pos bundled;
+                            // no 40ms PendingReliable retry needed over WebRTC SCTP reliable stream.
+                            let _ = transport.send_mouse_button_at(button, state, pos).await;
+                        }
+                        ClientInputItem::Key(ev) => {
+                            let _ = transport.send_control(&WireMessage::Input(ev)).await;
                         }
                     }
-                    pending.retain(|item| item.retries_left > 0);
-                    batch
-                };
-                for (seq, event) in to_send {
-                    let _ = transport
-                        .send_control(&WireMessage::ReliableInput { seq, event })
-                        .await;
                 }
             }
             _ = retry_interval.tick() => {
@@ -894,25 +1025,6 @@ async fn run_webrtc_client_loop(
                     {
                         pending_bitrate_kbps = None;
                     }
-                }
-                let to_retry: Vec<(u32, InputEvent)> = {
-                    let mut pending = inp_net.pending_reliable.lock();
-                    let now = Instant::now();
-                    let mut batch = Vec::new();
-                    for item in pending.iter_mut() {
-                        if item.retries_left > 0 && now.duration_since(item.last_sent) >= Duration::from_millis(40) {
-                            item.last_sent = now;
-                            item.retries_left -= 1;
-                            batch.push((item.seq, item.event.clone()));
-                        }
-                    }
-                    pending.retain(|item| item.retries_left > 0);
-                    batch
-                };
-                for (seq, event) in to_retry {
-                    let _ = transport
-                        .send_control(&WireMessage::ReliableInput { seq, event })
-                        .await;
                 }
             }
             _ = ping_interval.tick() => {
@@ -965,6 +1077,19 @@ async fn run_webrtc_client_loop(
         }
     }
 
+    inp_net.release_held_buttons();
+    for item in inp_net.drain_ordered() {
+        if let ClientInputItem::MouseButton {
+            button,
+            state: ButtonState::Released,
+            pos,
+        } = item
+        {
+            let _ = transport
+                .send_mouse_button_at(button, ButtonState::Released, pos)
+                .await;
+        }
+    }
     let _ = transport.send_control(&WireMessage::Disconnect).await;
     let _ = transport.close().await;
 }
@@ -1185,9 +1310,15 @@ fn main() -> Result<()> {
     });
 
     let weak_toggle_ctl = window.as_weak();
+    let sess_toggle_ctl = Arc::clone(&active_session);
     window.on_toggle_control_requested(move || {
         if let Some(win) = weak_toggle_ctl.upgrade() {
             let next = !win.get_remote_control_enabled();
+            if !next {
+                if let Some(sess) = sess_toggle_ctl.lock().as_ref() {
+                    sess.input_sender.release_held_buttons();
+                }
+            }
             win.set_remote_control_enabled(next);
         }
     });
@@ -1248,11 +1379,15 @@ fn main() -> Result<()> {
             ButtonState::Released
         };
         if let Some(sess) = sess_btn.lock().as_ref() {
-            if let Some((xn, yn)) = map_client_pos_to_video_norm(x, y, w, h, 1280.0, 720.0) {
-                sess.input_sender.send_mouse_move(xn, yn);
-            }
-            sess.input_sender
-                .send_reliable(InputEvent::MouseButton { button, state });
+            let pos = map_client_pos_to_video_norm(x, y, w, h, 1280.0, 720.0);
+            sess.input_sender.send_mouse_button(button, state, pos);
+        }
+    });
+
+    let sess_cancel = Arc::clone(&active_session);
+    window.on_pointer_cancel(move || {
+        if let Some(sess) = sess_cancel.lock().as_ref() {
+            sess.input_sender.release_held_buttons();
         }
     });
 
@@ -1274,7 +1409,7 @@ fn main() -> Result<()> {
                 ButtonState::Released
             };
             if let Some(sess) = sess_key.lock().as_ref() {
-                sess.input_sender.send_reliable(InputEvent::KeyEvent {
+                sess.input_sender.send_key(InputEvent::KeyEvent {
                     virtual_key: vk,
                     scan_code: sc,
                     state,

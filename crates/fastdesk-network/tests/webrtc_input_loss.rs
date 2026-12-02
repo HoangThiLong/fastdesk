@@ -376,7 +376,7 @@ fn webrtc_input_channels_coalesce_heartbeat_and_survive_10pct_packet_loss() {
 }
 
 #[test]
-fn webrtc_mouse_down_300ms_delay_auto_releases_and_resets_cleanly() {
+fn webrtc_long_drag_stays_held_and_2000ms_silence_auto_releases() {
     fastdesk_core::init_tracing("webrtc_mouse_button_safety_test");
 
     let network = Arc::new(MockUDPNetwork::new());
@@ -440,33 +440,24 @@ fn webrtc_mouse_down_300ms_delay_auto_releases_and_resets_cleanly() {
         }
         assert!(host.input_channels_ready() && client.input_channels_ready());
 
-        // Case 1: Normal drag (Down -> Move -> Up -> immediate Move) resets cleanly with 0 auto-releases.
-        let down1 = WireMessage::ReliableInput {
-            seq: 1,
-            event: InputEvent::MouseButton {
-                button: MouseButton::Left,
-                state: ButtonState::Pressed,
-            },
-        };
+        // Phase 1: Bundled reliable Move+Button ordering (`send_mouse_button_at`) + immediate post-release move.
+        client
+            .send_mouse_button_at(MouseButton::Left, ButtonState::Pressed, Some((2000, 2000)))
+            .await
+            .expect("down1");
         let drag_move = WireMessage::Input(InputEvent::MouseMove {
             x_norm: 3000,
             y_norm: 3000,
         });
-        let up1 = WireMessage::ReliableInput {
-            seq: 2,
-            event: InputEvent::MouseButton {
-                button: MouseButton::Left,
-                state: ButtonState::Released,
-            },
-        };
+        client.send_control(&drag_move).await.expect("drag_move");
+        client
+            .send_mouse_button_at(MouseButton::Left, ButtonState::Released, Some((3200, 3200)))
+            .await
+            .expect("up1");
         let post_move = WireMessage::Input(InputEvent::MouseMove {
             x_norm: 4500,
             y_norm: 4500,
         });
-
-        client.send_control(&down1).await.expect("down1");
-        client.send_control(&drag_move).await.expect("drag_move");
-        client.send_control(&up1).await.expect("up1");
         client.send_control(&post_move).await.expect("post_move");
 
         let mut phase1_rx = Vec::new();
@@ -476,68 +467,135 @@ fn webrtc_mouse_down_300ms_delay_auto_releases_and_resets_cleanly() {
                 phase1_rx.push(m);
             }
         }
-        assert!(phase1_rx.contains(&down1), "host must receive Down");
-        assert!(phase1_rx.contains(&up1), "host must receive Up");
+        let down_msg = WireMessage::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+        });
+        let up_msg = WireMessage::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+        });
+        let move_down_pos = phase1_rx
+            .iter()
+            .position(|m| {
+                *m == WireMessage::Input(InputEvent::MouseMove {
+                    x_norm: 2000,
+                    y_norm: 2000,
+                })
+            })
+            .expect("host must receive click coordinate over reliable channel");
+        let down_pos = phase1_rx
+            .iter()
+            .position(|m| *m == down_msg)
+            .expect("host must receive Down");
+        let move_up_pos = phase1_rx
+            .iter()
+            .position(|m| {
+                *m == WireMessage::Input(InputEvent::MouseMove {
+                    x_norm: 3200,
+                    y_norm: 3200,
+                })
+            })
+            .expect("host must receive release coordinate over reliable channel");
+        let up_pos = phase1_rx
+            .iter()
+            .position(|m| *m == up_msg)
+            .expect("host must receive Up");
+        assert!(move_down_pos < down_pos, "Move must precede Down");
+        assert!(
+            down_pos < move_up_pos && move_up_pos < up_pos,
+            "Release coordinate must precede Up"
+        );
         assert!(
             phase1_rx.contains(&post_move),
-            "host must receive immediate post-release MouseMove"
+            "host must receive post-release MouseMove"
         );
         assert_eq!(host.input_channel_stats().auto_released_buttons, 0);
 
-        // Case 2: Send Down and delay 300 ms without Up -> 200 ms safety net auto-releases Left!
-        let down2 = WireMessage::ReliableInput {
-            seq: 3,
-            event: InputEvent::MouseButton {
-                button: MouseButton::Left,
-                state: ButtonState::Pressed,
-            },
-        };
-        client.send_control(&down2).await.expect("down2");
-
+        // Phase 2: Long drag (600 ms > old 200 ms timeout) with live heartbeats stays held cleanly!
+        client
+            .send_mouse_button_at(MouseButton::Left, ButtonState::Pressed, Some((4000, 4000)))
+            .await
+            .expect("down2");
         let mut phase2_rx = Vec::new();
-        for _ in 0..15 {
-            // 15 * 20 ms = 300 ms virtual clock delay without Up
+        for step in 0..30 {
+            if step % 3 == 0 {
+                client
+                    .send_control(&WireMessage::Input(InputEvent::MouseMove {
+                        x_norm: 4000 + step * 50,
+                        y_norm: 4000,
+                    }))
+                    .await
+                    .expect("drag move");
+            }
             advance_both(&host_drive, &client_drive, Duration::from_millis(20));
             while let Some(m) = host.try_recv_control().await {
                 phase2_rx.push(m);
             }
         }
-
-        let auto_up = WireMessage::Input(InputEvent::MouseButton {
-            button: MouseButton::Left,
-            state: ButtonState::Released,
-        });
-        assert!(phase2_rx.contains(&down2), "host must receive down2");
         assert!(
-            phase2_rx.contains(&auto_up),
-            "host must auto-emit MouseButton::Released after 200 ms without Up"
+            !phase2_rx.contains(&up_msg),
+            "active 600 ms drag must NOT be prematurely auto-released"
         );
-        assert_eq!(host.input_channel_stats().auto_released_buttons, 1);
+        assert_eq!(host.input_channel_stats().auto_released_buttons, 0);
+        client
+            .send_mouse_button_at(MouseButton::Left, ButtonState::Released, Some((4500, 4000)))
+            .await
+            .expect("up2");
+        for _ in 0..10 {
+            advance_both(&host_drive, &client_drive, Duration::from_millis(10));
+            while let Some(m) = host.try_recv_control().await {
+                phase2_rx.push(m);
+            }
+        }
+        assert!(phase2_rx.contains(&up_msg));
 
-        // Late Up arriving at 300 ms + subsequent MouseMove are processed cleanly without sticking.
-        let late_up = WireMessage::ReliableInput {
-            seq: 4,
-            event: InputEvent::MouseButton {
-                button: MouseButton::Left,
-                state: ButtonState::Released,
-            },
-        };
-        let after_move = WireMessage::Input(InputEvent::MouseMove {
-            x_norm: 6000,
-            y_norm: 6000,
-        });
-        client.send_control(&late_up).await.expect("late_up");
-        client.send_control(&after_move).await.expect("after_move");
+        // Phase 3: Send Down then pause ALL Client activity/heartbeats for 2100 ms -> safety net auto-releases!
+        client
+            .send_mouse_button_at(MouseButton::Left, ButtonState::Pressed, Some((5000, 5000)))
+            .await
+            .expect("down3");
+        for _ in 0..5 {
+            advance_both(&host_drive, &client_drive, Duration::from_millis(10));
+            while host.try_recv_control().await.is_some() {}
+        }
+        client.set_input_heartbeat_paused(true);
 
         let mut phase3_rx = Vec::new();
-        for _ in 0..20 {
-            advance_both(&host_drive, &client_drive, Duration::from_millis(10));
+        for _ in 0..44 {
+            // 44 * 50 ms = 2200 ms of complete silence (no heartbeats, no moves, no Up)
+            advance_both(&host_drive, &client_drive, Duration::from_millis(50));
             while let Some(m) = host.try_recv_control().await {
                 phase3_rx.push(m);
             }
         }
-        assert!(phase3_rx.contains(&late_up));
-        assert!(phase3_rx.contains(&after_move));
+        assert!(
+            phase3_rx.contains(&up_msg),
+            "host must auto-release Left after >= 2000 ms of complete input silence"
+        );
+        assert_eq!(host.input_channel_stats().auto_released_buttons, 1);
+
+        // Resume heartbeats, send late Up + subsequent MouseMove -> processed cleanly.
+        client.set_input_heartbeat_paused(false);
+        client
+            .send_mouse_button_at(MouseButton::Left, ButtonState::Released, Some((5500, 5500)))
+            .await
+            .expect("late_up");
+        let after_move = WireMessage::Input(InputEvent::MouseMove {
+            x_norm: 6000,
+            y_norm: 6000,
+        });
+        client.send_control(&after_move).await.expect("after_move");
+
+        let mut phase4_rx = Vec::new();
+        for _ in 0..20 {
+            advance_both(&host_drive, &client_drive, Duration::from_millis(10));
+            while let Some(m) = host.try_recv_control().await {
+                phase4_rx.push(m);
+            }
+        }
+        assert!(phase4_rx.contains(&up_msg));
+        assert!(phase4_rx.contains(&after_move));
 
         host.close().await.expect("close host");
         client.close().await.expect("close client");

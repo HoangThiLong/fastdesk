@@ -68,6 +68,7 @@ export component MainWindow inherits Window {
     callback disconnect-requested();
     callback pointer-moved(float, float, float, float);
     callback pointer-button(int, bool, float, float, float, float);
+    callback pointer-cancel();
     callback pointer-scrolled(float, float);
     callback key-input(string, bool);
 
@@ -170,6 +171,9 @@ export component MainWindow inherits Window {
         }
         pointer-button(btn, pressed, x, y, w, h) => {
             root.pointer-button(btn, pressed, x, y, w, h);
+        }
+        pointer-cancel => {
+            root.pointer-cancel();
         }
         pointer-scrolled(dx, dy) => {
             root.pointer-scrolled(dx, dy);
