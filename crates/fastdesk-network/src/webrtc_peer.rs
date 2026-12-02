@@ -139,6 +139,7 @@ fn wire_message_kind_label(msg: &WireMessage) -> &'static str {
         WireMessage::Pong { .. } => "Pong",
         WireMessage::RequestKeyframe => "RequestKeyframe",
         WireMessage::SetBitrate { .. } => "SetBitrate",
+        WireMessage::TrustGrant { .. } => "TrustGrant",
         WireMessage::Disconnect => "Disconnect",
         WireMessage::Hello { .. } => "Hello",
         WireMessage::HelloAck { .. } => "HelloAck",

@@ -1,5 +1,6 @@
-import { Button, LineEdit } from "std-widgets.slint";
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "../themes/dark.slint";
+import { TrustedDeviceRow } from "types.slint";
 
 export component ClientView inherits Rectangle {
     in-out property <string> room-id: "";
@@ -11,171 +12,335 @@ export component ClientView inherits Rectangle {
     in property <string> status-label: "Chưa kết nối";
     in property <string> error-message: "";
     in property <bool> is-connecting: false;
+    in property <[TrustedDeviceRow]> trusted-devices: [];
+    in property <bool> is-probing-trusted: false;
 
     callback back-clicked();
     callback connect-webrtc-clicked(string, string);
+    callback connect-trusted-clicked(string);
+    callback remove-trusted-clicked(string);
+    callback refresh-trusted-clicked();
     callback connect-lan-clicked(string);
 
     background: Theme.bg;
 
     VerticalLayout {
-        padding: 24px;
-        spacing: 16px;
+        padding: 20px;
+        spacing: 14px;
 
-        VerticalLayout {
-            vertical-stretch: 1;
-            alignment: center;
+        // Top header bar
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 12px;
 
             HorizontalLayout {
-                alignment: center;
+                spacing: 10px;
+                if root.can-go-home: Button {
+                    text: "← Trang chủ";
+                    enabled: !root.is-connecting;
+                    clicked => {
+                        root.back-clicked();
+                    }
+                }
+                Text {
+                    text: "Kết nối tới Host";
+                    color: Theme.text-primary;
+                    font-size: 20px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+            }
 
-                Rectangle {
-                    width: 480px;
-                    background: Theme.surface;
-                    border-radius: 12px;
-                    border-width: 1px;
-                    border-color: Theme.border;
+            Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: root.status-code == "connected" ? Theme.status-connected
+                    : root.status-code == "connecting" ? Theme.status-connecting
+                    : root.status-code == "error" ? Theme.status-error
+                    : Theme.status-idle;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: root.status-label;
+                        color: #0D1117;
+                        font-size: 12px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
 
-                    VerticalLayout {
-                        padding: 28px;
-                        spacing: 16px;
+        // Main 2-column content: Trusted Devices (1-tap) | Quick Pairing Code (unknown peer)
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 16px;
 
-                        HorizontalLayout {
-                            alignment: space-between;
-                            spacing: 12px;
+            // Left panel: Trusted Devices
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 310px;
+                background: Theme.surface;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.border;
 
-                            HorizontalLayout {
-                                spacing: 10px;
-                                if root.can-go-home: Button {
-                                    text: "← Trang chủ";
-                                    enabled: !root.is-connecting;
-                                    clicked => {
-                                        root.back-clicked();
-                                    }
-                                }
-                                Text {
-                                    text: "Kết nối tới Host";
-                                    color: Theme.text-primary;
-                                    font-size: 22px;
-                                    font-weight: 700;
-                                    vertical-alignment: center;
-                                }
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 8px;
+
+                        Text {
+                            text: "Thiết bị đã tin cậy";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        Button {
+                            text: root.is-probing-trusted ? "Đang kiểm tra..." : "Làm mới";
+                            enabled: !root.is-connecting && !root.is-probing-trusted;
+                            clicked => {
+                                root.refresh-trusted-clicked();
                             }
+                        }
+                    }
 
-                            Rectangle {
-                                height: 26px;
-                                border-radius: 13px;
-                                background: root.status-code == "connected" ? Theme.status-connected
-                                    : root.status-code == "connecting" ? Theme.status-connecting
-                                    : root.status-code == "error" ? Theme.status-error
-                                    : Theme.status-idle;
-                                HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
+                    if root.trusted-devices.length == 0: Rectangle {
+                        vertical-stretch: 1;
+                        background: Theme.elevated;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 18px;
+                            alignment: center;
+                            spacing: 6px;
+
+                            Text {
+                                text: "Chưa có thiết bị đã tin cậy";
+                                color: Theme.text-primary;
+                                font-size: 14px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "Lần đầu kết nối bằng Room ID + mã 6 số, rồi chọn \"Tin cậy\" trên Host để dùng kết nối 1 chạm ở các lần sau.";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    if root.trusted-devices.length > 0: ScrollView {
+                        vertical-stretch: 1;
+
+                        VerticalLayout {
+                            spacing: 10px;
+                            alignment: start;
+
+                            for dev in root.trusted-devices: Rectangle {
+                                background: Theme.elevated;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: dev.online ? #1F4E35 : Theme.border;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Rectangle {
+                                                width: 10px;
+                                                height: 10px;
+                                                border-radius: 5px;
+                                                y: (parent.height - self.height) / 2;
+                                                background: dev.online ? Theme.status-connected : Theme.status-idle;
+                                            }
+                                            Text {
+                                                text: dev.name;
+                                                color: Theme.text-primary;
+                                                font-size: 14px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            height: 20px;
+                                            border-radius: 10px;
+                                            background: dev.online ? #143625 : #1E242E;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: dev.status-text;
+                                                    color: dev.online ? Theme.status-connected : Theme.text-muted;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     Text {
-                                        text: root.status-label;
-                                        color: #0D1117;
-                                        font-size: 12px;
-                                        font-weight: 700;
-                                        vertical-alignment: center;
+                                        text: "Room: " + dev.room-id + " · ID: " + dev.fingerprint;
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Button {
+                                            text: "Kết nối";
+                                            primary: true;
+                                            horizontal-stretch: 1;
+                                            enabled: !root.is-connecting;
+                                            clicked => {
+                                                root.connect-trusted-clicked(dev.device-id);
+                                            }
+                                        }
+                                        Button {
+                                            text: "Xóa tin cậy";
+                                            enabled: !root.is-connecting;
+                                            clicked => {
+                                                root.remove-trusted-clicked(dev.device-id);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                    }
+                }
+            }
 
-                        if !root.lan-fallback: VerticalLayout {
-                            spacing: 14px;
+            // Right panel: One-time 6-digit code / LAN fallback
+            Rectangle {
+                width: 340px;
+                background: Theme.surface;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.border;
 
-                            VerticalLayout {
-                                spacing: 6px;
-                                Text {
-                                    text: "Room ID";
-                                    color: Theme.text-muted;
-                                    font-size: 12px;
-                                }
-                                LineEdit {
-                                    text <=> root.room-id;
-                                    placeholder-text: "vd: fd-f4n58h";
-                                    enabled: !root.is-connecting;
-                                }
-                            }
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
 
-                            VerticalLayout {
-                                spacing: 6px;
-                                Text {
-                                    text: "Mã 6 số";
-                                    color: Theme.text-muted;
-                                    font-size: 12px;
-                                }
-                                LineEdit {
-                                    text <=> root.pairing-code;
-                                    placeholder-text: "123456";
-                                    enabled: !root.is-connecting;
-                                }
-                            }
-                        }
+                    Text {
+                        text: "Kết nối bằng mã 6 số";
+                        color: Theme.text-primary;
+                        font-size: 16px;
+                        font-weight: 700;
+                    }
 
-                        if root.lan-fallback: VerticalLayout {
+                    if !root.lan-fallback: VerticalLayout {
+                        spacing: 12px;
+
+                        VerticalLayout {
                             spacing: 6px;
                             Text {
-                                text: "Địa chỉ Host LAN (IP:Port)";
+                                text: "Room ID";
                                 color: Theme.text-muted;
                                 font-size: 12px;
                             }
                             LineEdit {
-                                text <=> root.host-address;
-                                placeholder-text: "192.168.1.10:9000";
+                                text <=> root.room-id;
+                                placeholder-text: "vd: fd-f4n58h";
                                 enabled: !root.is-connecting;
                             }
                         }
 
-                        if root.error-message != "": Rectangle {
-                            background: #2D1519;
-                            border-color: Theme.status-error;
-                            border-width: 1px;
-                            border-radius: 8px;
-                            HorizontalLayout {
-                                padding: 10px;
-                                Text {
-                                    text: root.error-message;
-                                    color: #FCA5A5;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-
-                        Button {
-                            text: root.is-connecting ? "Đang kết nối..." : "Kết nối";
-                            primary: true;
-                            enabled: !root.is-connecting;
-                            height: 42px;
-                            clicked => {
-                                if root.lan-fallback {
-                                    root.connect-lan-clicked(root.host-address);
-                                } else {
-                                    root.connect-webrtc-clicked(root.room-id, root.pairing-code);
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            height: 22px;
+                        VerticalLayout {
+                            spacing: 6px;
                             Text {
-                                text: root.lan-fallback
-                                    ? "Quay lại kết nối WebRTC (Room ID + mã 6 số)"
-                                    : "Hoặc kết nối trực tiếp LAN (IP:Port)";
-                                color: Theme.accent;
+                                text: "Mã 6 số";
+                                color: Theme.text-muted;
                                 font-size: 12px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
                             }
-                            TouchArea {
+                            LineEdit {
+                                text <=> root.pairing-code;
+                                placeholder-text: "123456";
                                 enabled: !root.is-connecting;
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.lan-fallback = !root.lan-fallback;
-                                }
+                            }
+                        }
+                    }
+
+                    if root.lan-fallback: VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Địa chỉ Host LAN (IP:Port)";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                        }
+                        LineEdit {
+                            text <=> root.host-address;
+                            placeholder-text: "192.168.1.10:9000";
+                            enabled: !root.is-connecting;
+                        }
+                    }
+
+                    if root.error-message != "": Rectangle {
+                        background: #2D1519;
+                        border-color: Theme.status-error;
+                        border-width: 1px;
+                        border-radius: 8px;
+                        HorizontalLayout {
+                            padding: 10px;
+                            Text {
+                                text: root.error-message;
+                                color: #FCA5A5;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Button {
+                        text: root.is-connecting ? "Đang kết nối..." : "Kết nối";
+                        primary: true;
+                        enabled: !root.is-connecting;
+                        height: 40px;
+                        clicked => {
+                            if root.lan-fallback {
+                                root.connect-lan-clicked(root.host-address);
+                            } else {
+                                root.connect-webrtc-clicked(root.room-id, root.pairing-code);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 22px;
+                        Text {
+                            text: root.lan-fallback
+                                ? "Quay lại kết nối WebRTC (Room ID + mã 6 số)"
+                                : "Hoặc kết nối trực tiếp LAN (IP:Port)";
+                            color: Theme.accent;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            enabled: !root.is-connecting;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.lan-fallback = !root.lan-fallback;
                             }
                         }
                     }

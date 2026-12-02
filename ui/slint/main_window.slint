@@ -1,8 +1,11 @@
 import { Theme } from "../themes/dark.slint";
+import { TrustedDeviceRow } from "types.slint";
 import { HomeView } from "home_view.slint";
 import { HostView } from "host_view.slint";
 import { ClientView } from "client_view.slint";
 import { StreamView } from "stream_view.slint";
+
+export { TrustedDeviceRow }
 
 export component MainWindow inherits Window {
     title: "FastDesk";
@@ -30,12 +33,19 @@ export component MainWindow inherits Window {
     in-out property <bool> host-running: false;
     in-out property <string> host-copied-hint: "";
     in-out property <string> host-metrics-text: "";
+    in-out property <bool> host-trust-prompt-visible: false;
+    in-out property <string> host-trust-prompt-device-id: "";
+    in-out property <string> host-trust-prompt-name: "";
+    in-out property <string> host-trust-prompt-fingerprint: "";
+    in-out property <[TrustedDeviceRow]> host-trusted-clients: [];
 
     // Client mode fields
     in-out property <string> room-id: "";
     in-out property <string> pairing-code: "";
     in-out property <string> host-address: "127.0.0.1:9000";
     in-out property <bool> lan-fallback: false;
+    in-out property <[TrustedDeviceRow]> trusted-devices: [];
+    in-out property <bool> is-probing-trusted: false;
 
     // StreamView fields
     in-out property <string> route-label: "Direct P2P";
@@ -61,8 +71,13 @@ export component MainWindow inherits Window {
     callback host-allow-control-toggled(bool);
     callback host-start-requested(string, string, int, bool);
     callback host-stop-requested();
+    callback host-trust-decision(bool);
+    callback host-revoke-client-requested(string);
 
     callback connect-webrtc-requested(string, string);
+    callback connect-trusted-requested(string);
+    callback remove-trusted-requested(string);
+    callback refresh-trusted-requested();
     callback connect-lan-requested(string);
     callback toggle-control-requested();
     callback disconnect-requested();
@@ -100,6 +115,10 @@ export component MainWindow inherits Window {
         status-label: root.status-label;
         error-message: root.error-message;
         host-metrics-text: root.host-metrics-text;
+        trust-prompt-visible: root.host-trust-prompt-visible;
+        trust-prompt-name: root.host-trust-prompt-name;
+        trust-prompt-fingerprint: root.host-trust-prompt-fingerprint;
+        trusted-clients: root.host-trusted-clients;
         back-clicked => {
             root.navigate-home();
         }
@@ -118,6 +137,12 @@ export component MainWindow inherits Window {
         stop-host-clicked => {
             root.host-stop-requested();
         }
+        trust-decision-clicked(approved) => {
+            root.host-trust-decision(approved);
+        }
+        revoke-client-clicked(dev-id) => {
+            root.host-revoke-client-requested(dev-id);
+        }
     }
 
     if root.active-page == "client": ClientView {
@@ -132,11 +157,22 @@ export component MainWindow inherits Window {
         status-label: root.status-label;
         error-message: root.error-message;
         is-connecting: root.is-connecting;
+        trusted-devices: root.trusted-devices;
+        is-probing-trusted: root.is-probing-trusted;
         back-clicked => {
             root.navigate-home();
         }
         connect-webrtc-clicked(room, code) => {
             root.connect-webrtc-requested(room, code);
+        }
+        connect-trusted-clicked(dev-id) => {
+            root.connect-trusted-requested(dev-id);
+        }
+        remove-trusted-clicked(dev-id) => {
+            root.remove-trusted-requested(dev-id);
+        }
+        refresh-trusted-clicked => {
+            root.refresh-trusted-requested();
         }
         connect-lan-clicked(addr) => {
             root.connect-lan-requested(addr);

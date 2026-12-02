@@ -1,5 +1,6 @@
-import { Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "../themes/dark.slint";
+import { TrustedDeviceRow } from "types.slint";
 
 export component HostView inherits Rectangle {
     in-out property <string> room-id: "";
@@ -13,6 +14,10 @@ export component HostView inherits Rectangle {
     in property <string> status-label: "Chưa kết nối";
     in property <string> error-message: "";
     in property <string> host-metrics-text: "";
+    in property <bool> trust-prompt-visible: false;
+    in property <string> trust-prompt-name: "";
+    in property <string> trust-prompt-fingerprint: "";
+    in property <[TrustedDeviceRow]> trusted-clients: [];
 
     callback back-clicked();
     callback regenerate-clicked();
@@ -20,6 +25,8 @@ export component HostView inherits Rectangle {
     callback allow-control-toggled(bool);
     callback start-host-clicked(string, string, int, bool);
     callback stop-host-clicked();
+    callback trust-decision-clicked(bool);
+    callback revoke-client-clicked(string);
 
     background: Theme.bg;
 
@@ -33,9 +40,10 @@ export component HostView inherits Rectangle {
 
             HorizontalLayout {
                 alignment: center;
+                spacing: 16px;
 
                 Rectangle {
-                    width: 520px;
+                    width: 480px;
                     background: Theme.surface;
                     border-radius: 12px;
                     border-width: 1px;
@@ -211,6 +219,112 @@ export component HostView inherits Rectangle {
                             height: 42px;
                             clicked => {
                                 root.stop-host-clicked();
+                            }
+                        }
+
+                        if root.trust-prompt-visible: Rectangle {
+                            background: #132238;
+                            border-color: Theme.accent;
+                            border-width: 1px;
+                            border-radius: 10px;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+
+                                Text {
+                                    text: "Tin cậy thiết bị này?";
+                                    color: Theme.text-primary;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                }
+                                Text {
+                                    text: root.trust-prompt-name + " · ID: " + root.trust-prompt-fingerprint;
+                                    color: Theme.accent;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: "Nếu đồng ý, thiết bị này sẽ được phép kết nối lại 1 chạm vào lần sau mà không cần mã 6 số.";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Button {
+                                        text: "Tin cậy";
+                                        primary: true;
+                                        horizontal-stretch: 1;
+                                        clicked => {
+                                            root.trust-decision-clicked(true);
+                                        }
+                                    }
+                                    Button {
+                                        text: "Chỉ lần này";
+                                        clicked => {
+                                            root.trust-decision-clicked(false);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.trusted-clients.length > 0: Rectangle {
+                    width: 280px;
+                    background: Theme.surface;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 12px;
+
+                        Text {
+                            text: "Client đã tin cậy";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 700;
+                        }
+
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                spacing: 8px;
+                                alignment: start;
+
+                                for dev in root.trusted-clients: Rectangle {
+                                    background: Theme.elevated;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 6px;
+
+                                        Text {
+                                            text: dev.name;
+                                            color: Theme.text-primary;
+                                            font-size: 13px;
+                                            font-weight: 700;
+                                        }
+                                        Text {
+                                            text: "ID: " + dev.fingerprint;
+                                            color: Theme.text-muted;
+                                            font-size: 11px;
+                                        }
+                                        Button {
+                                            text: "Xóa tin cậy";
+                                            clicked => {
+                                                root.revoke-client-clicked(dev.device-id);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

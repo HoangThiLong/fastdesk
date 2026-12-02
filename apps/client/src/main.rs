@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use fastdesk_codec::{DecodedFrame, OpenH264Decoder, VideoDecoder};
 use fastdesk_core::{
-    init_tracing, DeviceIdentity, HeartbeatTracker, LatestQueue, LocalRuntimeConfig,
-    MetricsAggregator, SessionState,
+    build_trusted_auth_token, current_unix_secs, init_tracing, load_or_create_persistent_identity,
+    local_device_name, pubkey_fingerprint, verify_device_id_matches_pubkey,
+    verify_probe_response_payload, ClientTrustStore, DeviceIdentity, HeartbeatTracker,
+    KeyringTrustStore, LatestQueue, LocalRuntimeConfig, MetricsAggregator, SessionState,
+    TrustedHost,
 };
 use fastdesk_host::ui_glue::wire_host_ui;
 use fastdesk_input::slint_key_to_vk;
@@ -23,7 +26,8 @@ use fastdesk_protocol::{
     WireMessage,
 };
 use fastdesk_ui::{
-    apply_connected_route, apply_session_metrics, apply_session_state, MainWindow, VideoSurface,
+    apply_connected_route, apply_session_metrics, apply_session_state, set_trusted_hosts_model,
+    MainWindow, TrustedDeviceRow, VideoSurface,
 };
 use parking_lot::Mutex;
 use slint::{ComponentHandle, Weak};
@@ -35,6 +39,7 @@ enum ClientTarget {
         signaling_url_override: Option<String>,
         room: String,
         pairing_code: String,
+        trusted_host: Option<TrustedHost>,
         requested_bitrate_kbps: Option<u32>,
         force_relay: bool,
         stun_only: bool,
@@ -248,10 +253,168 @@ impl ClientSessionHandle {
     }
 }
 
+fn load_trusted_host_rows(
+    status_map: &HashMap<String, bool>,
+    probing: bool,
+) -> Vec<TrustedDeviceRow> {
+    let store = KeyringTrustStore::default();
+    let Ok(hosts) = store.list_trusted_hosts() else {
+        return Vec::new();
+    };
+    hosts
+        .into_iter()
+        .map(|h| {
+            let fp = pubkey_fingerprint(&h.pubkey_hex).unwrap_or_else(|_| h.device_id.clone());
+            let online = status_map.get(&h.device_id).copied().unwrap_or(false);
+            let status_text = if online {
+                "Online"
+            } else if probing && !status_map.contains_key(&h.device_id) {
+                "Đang kiểm tra..."
+            } else {
+                "Offline"
+            };
+            TrustedDeviceRow {
+                device_id: h.device_id.into(),
+                name: h.name.into(),
+                fingerprint: fp.into(),
+                room_id: h.room_id.into(),
+                online,
+                status_text: status_text.into(),
+            }
+        })
+        .collect()
+}
+
+fn spawn_probe_trusted_hosts(
+    weak_window: Weak<MainWindow>,
+    online_cache: Arc<Mutex<HashMap<String, bool>>>,
+    probing_flag: Arc<AtomicBool>,
+    active_session: Arc<Mutex<Option<ClientSessionHandle>>>,
+    signaling_url_override: Option<String>,
+) {
+    if probing_flag
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    let rows_snapshot = load_trusted_host_rows(&online_cache.lock(), true);
+    if rows_snapshot.is_empty() {
+        probing_flag.store(false, Ordering::Release);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = weak_window.upgrade() {
+                set_trusted_hosts_model(&win, Vec::new());
+                win.set_is_probing_trusted(false);
+            }
+        });
+        return;
+    }
+
+    let weak_start = weak_window.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(win) = weak_start.upgrade() {
+            win.set_is_probing_trusted(true);
+            set_trusted_hosts_model(&win, rows_snapshot);
+        }
+    });
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(rt) = rt {
+            let cache_rt = Arc::clone(&online_cache);
+            let weak_rt = weak_window.clone();
+            rt.block_on(async move {
+                let sig_base = signaling_url_override
+                    .or_else(|| {
+                        LocalRuntimeConfig::load(None)
+                            .ok()
+                            .map(|c| c.signaling_url)
+                    })
+                    .unwrap_or_default();
+                let hosts = KeyringTrustStore::default()
+                    .list_trusted_hosts()
+                    .unwrap_or_default();
+
+                for mut host in hosts {
+                    if active_session.lock().is_some() || sig_base.trim().is_empty() {
+                        break;
+                    }
+                    let nonce = DeviceIdentity::generate().device_id();
+                    let ws_url = build_room_ws_url(&sig_base, &host.room_id, "client");
+                    let mut is_online = false;
+
+                    if let Ok(Ok(mut sig)) = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        SignalingClient::connect(&ws_url),
+                    )
+                    .await
+                    {
+                        let probe_msg = SignalingMessage::IceCandidate {
+                            candidate: format!("fastdesk-probe:{nonce}"),
+                            sdp_mid: None,
+                            sdp_mline_index: None,
+                        };
+                        if sig.send(&probe_msg).await.is_ok() {
+                            let deadline = tokio::time::sleep(Duration::from_millis(1200));
+                            tokio::pin!(deadline);
+                            loop {
+                                tokio::select! {
+                                    _ = &mut deadline => break,
+                                    res = sig.recv() => match res {
+                                        Ok(Some(SignalingMessage::IceCandidate { candidate, .. })) => {
+                                            if let Some(live_name) = verify_probe_response_payload(
+                                                &candidate,
+                                                &nonce,
+                                                &host.pubkey_hex,
+                                            ) {
+                                                is_online = true;
+                                                if !live_name.trim().is_empty() && live_name != host.name {
+                                                    host.name = live_name;
+                                                    let _ = KeyringTrustStore::default().store_trusted_host(host.clone());
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        Ok(Some(_)) => {}
+                                        Ok(None) | Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    cache_rt.lock().insert(host.device_id.clone(), is_online);
+                    let updated_rows = load_trusted_host_rows(&cache_rt.lock(), true);
+                    let w = weak_rt.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = w.upgrade() {
+                            set_trusted_hosts_model(&win, updated_rows);
+                        }
+                    });
+                }
+            });
+        }
+
+        probing_flag.store(false, Ordering::Release);
+        let final_rows = load_trusted_host_rows(&online_cache.lock(), false);
+        let w_end = weak_window.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = w_end.upgrade() {
+                set_trusted_hosts_model(&win, final_rows);
+                win.set_is_probing_trusted(false);
+            }
+        });
+    });
+}
+
 fn start_client_session(
     target: ClientTarget,
     weak_window: Weak<MainWindow>,
     surface: Arc<Mutex<VideoSurface>>,
+    online_cache: Arc<Mutex<HashMap<String, bool>>>,
 ) -> ClientSessionHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let encoded_queue = LatestQueue::<EncodedPacket>::new(2);
@@ -407,6 +570,7 @@ fn start_client_session(
                     signaling_url_override,
                     room,
                     pairing_code,
+                    trusted_host,
                     requested_bitrate_kbps,
                     force_relay,
                     stun_only,
@@ -415,6 +579,7 @@ fn start_client_session(
                         signaling_url_override,
                         room,
                         pairing_code,
+                        trusted_host,
                         requested_bitrate_kbps,
                         force_relay,
                         stun_only,
@@ -425,6 +590,7 @@ fn start_client_session(
                         tx_wake_dec,
                         rtt_atomic,
                         dropped_net,
+                        online_cache,
                     )
                     .await;
                 }
@@ -707,6 +873,7 @@ async fn run_webrtc_client_loop(
     signaling_url_override: Option<String>,
     room: String,
     pairing_code: String,
+    trusted_host: Option<TrustedHost>,
     requested_bitrate_kbps: Option<u32>,
     force_relay: bool,
     stun_only: bool,
@@ -717,6 +884,7 @@ async fn run_webrtc_client_loop(
     tx_wake_dec: crossbeam_channel::Sender<()>,
     rtt_atomic: Arc<AtomicU32>,
     dropped_net: Arc<std::sync::atomic::AtomicU64>,
+    online_cache: Arc<Mutex<HashMap<String, bool>>>,
 ) {
     let mut runtime_cfg = match LocalRuntimeConfig::load(None) {
         Ok(c) => c,
@@ -763,7 +931,8 @@ async fn run_webrtc_client_loop(
         "Selected Client ICE UDP bind addresses"
     );
 
-    let client_id = DeviceIdentity::generate();
+    let client_id = load_or_create_persistent_identity();
+    let device_name = local_device_name();
     let ws_url = build_room_ws_url(&sig_base, &room, "client");
     let mut signaling = match SignalingClient::connect(&ws_url).await {
         Ok(s) => s,
@@ -778,13 +947,26 @@ async fn run_webrtc_client_loop(
         }
     };
 
+    let (send_code, send_auth_token) = if let Some(ref th) = trusted_host {
+        let tok = build_trusted_auth_token(
+            &client_id,
+            &room,
+            &th.pubkey_hex,
+            &th.auth_token,
+            current_unix_secs(),
+        );
+        (String::new(), tok)
+    } else {
+        (pairing_code, String::new())
+    };
+
     if let Err(err) = signaling
         .send(&SignalingMessage::PairRequest {
             device_id: client_id.device_id(),
-            device_name: "FastDesk-Client".into(),
+            device_name,
             client_pubkey_hex: client_id.public_key_hex(),
-            pairing_code,
-            auth_token: String::new(),
+            pairing_code: send_code,
+            auth_token: send_auth_token,
         })
         .await
     {
@@ -808,6 +990,27 @@ async fn run_webrtc_client_loop(
                 host_pubkey_hex,
                 ..
             })) => {
+                if let Some(ref th) = trusted_host {
+                    let expected_pk = th.pubkey_hex.trim().to_ascii_lowercase();
+                    let actual_pk = host_pubkey_hex.trim().to_ascii_lowercase();
+                    if expected_pk != actual_pk {
+                        let w_err = weak_window.clone();
+                        let room_fallback = room.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(win) = w_err.upgrade() {
+                                win.set_room_id(room_fallback.into());
+                                win.set_pairing_code("".into());
+                                apply_session_state(
+                                    &win,
+                                    &SessionState::Error(
+                                        "Định danh Host không khớp thiết bị đã tin cậy — vui lòng nhập mã 6 số nếu bạn chắc chắn muốn kết nối".into(),
+                                    ),
+                                );
+                            }
+                        });
+                        return;
+                    }
+                }
                 host_pubkey = Some(host_pubkey_hex);
             }
             Ok(Some(SignalingMessage::PairResult {
@@ -816,8 +1019,15 @@ async fn run_webrtc_client_loop(
                 ..
             })) => {
                 let msg = format!("Pairing rejected: {reason}");
+                let w_err = weak_window.clone();
+                let was_trusted_attempt = trusted_host.is_some();
+                let room_fallback = room.clone();
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(win) = weak_window.upgrade() {
+                    if let Some(win) = w_err.upgrade() {
+                        if was_trusted_attempt {
+                            win.set_room_id(room_fallback.into());
+                            win.set_pairing_code("".into());
+                        }
                         apply_session_state(&win, &SessionState::Error(msg));
                     }
                 });
@@ -1062,6 +1272,52 @@ async fn run_webrtc_client_loop(
                     WireMessage::InputAck { seq } => {
                         inp_net.pending_reliable.lock().retain(|item| item.seq != seq);
                     }
+                    WireMessage::TrustGrant {
+                        host_device_id,
+                        host_name,
+                        host_pubkey_hex,
+                        room_id,
+                        issued_token,
+                    } => {
+                        let pubkey_matches = host_pubkey_hex
+                            .trim()
+                            .eq_ignore_ascii_case(host_pubkey_str.trim());
+                        let id_matches = verify_device_id_matches_pubkey(&host_device_id, &host_pubkey_hex)
+                            .unwrap_or(false);
+                        if pubkey_matches && id_matches && !issued_token.is_empty() {
+                            let clean_name = if host_name.trim().is_empty() {
+                                format!("Host-{}", &host_device_id[..6.min(host_device_id.len())])
+                            } else {
+                                host_name.trim().to_string()
+                            };
+                            let mut store = KeyringTrustStore::default();
+                            if let Err(err) = store.store_trusted_host(TrustedHost {
+                                device_id: host_device_id.clone(),
+                                name: clean_name,
+                                pubkey_hex: host_pubkey_hex,
+                                room_id,
+                                auth_token: issued_token,
+                            }) {
+                                tracing::warn!(session_id, event = "client_store_trusted_host_failed", error = %err, "Failed saving trusted host");
+                            } else {
+                                tracing::info!(session_id, event = "trusted_host_saved", host_id = %host_device_id, "Saved trusted Host to KeyringTrustStore");
+                                online_cache.lock().insert(host_device_id, true);
+                                let rows = load_trusted_host_rows(&online_cache.lock(), false);
+                                let weak_trust_ui = weak_window.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(win) = weak_trust_ui.upgrade() {
+                                        set_trusted_hosts_model(&win, rows);
+                                    }
+                                });
+                            }
+                        } else {
+                            tracing::warn!(
+                                session_id,
+                                event = "trust_grant_rejected_mismatch",
+                                "Ignored TrustGrant with mismatched Host pubkey or device_id"
+                            );
+                        }
+                    }
                     WireMessage::Disconnect => {
                         let weak_disc = weak_window.clone();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -1117,6 +1373,7 @@ fn parse_connect_target(raw: &str) -> Result<ClientTarget, String> {
             signaling_url_override: None,
             room,
             pairing_code: code,
+            trusted_host: None,
             requested_bitrate_kbps: None,
             force_relay: false,
             stun_only: false,
@@ -1140,6 +1397,7 @@ fn parse_connect_target(raw: &str) -> Result<ClientTarget, String> {
             signaling_url_override: Some(base.to_string()),
             room,
             pairing_code: code,
+            trusted_host: None,
             requested_bitrate_kbps: None,
             force_relay: false,
             stun_only: false,
@@ -1196,6 +1454,12 @@ fn main() -> Result<()> {
         cli_stun_only,
     );
 
+    let surface = Arc::new(Mutex::new(VideoSurface::new(1280, 720)));
+    let active_session = Arc::new(Mutex::new(Option::<ClientSessionHandle>::None));
+    let online_cache = Arc::new(Mutex::new(HashMap::<String, bool>::new()));
+    let probing_flag = Arc::new(AtomicBool::new(false));
+    set_trusted_hosts_model(&window, load_trusted_host_rows(&online_cache.lock(), false));
+
     let weak_nav_home = window.as_weak();
     window.on_navigate_home(move || {
         if let Some(win) = weak_nav_home.upgrade() {
@@ -1217,19 +1481,58 @@ fn main() -> Result<()> {
     });
 
     let weak_nav_client = window.as_weak();
+    let probe_cache_nav = Arc::clone(&online_cache);
+    let probe_flag_nav = Arc::clone(&probing_flag);
+    let sess_nav_client = Arc::clone(&active_session);
+    let sig_nav_client = cli_signaling_url.clone();
     window.on_navigate_client(move || {
         if let Some(win) = weak_nav_client.upgrade() {
             win.set_active_page("client".into());
             win.set_error_message("".into());
+            spawn_probe_trusted_hosts(
+                weak_nav_client.clone(),
+                Arc::clone(&probe_cache_nav),
+                Arc::clone(&probe_flag_nav),
+                Arc::clone(&sess_nav_client),
+                sig_nav_client.clone(),
+            );
         }
     });
 
-    let surface = Arc::new(Mutex::new(VideoSurface::new(1280, 720)));
-    let active_session = Arc::new(Mutex::new(Option::<ClientSessionHandle>::None));
+    let weak_refresh = window.as_weak();
+    let probe_cache_ref = Arc::clone(&online_cache);
+    let probe_flag_ref = Arc::clone(&probing_flag);
+    let sess_ref = Arc::clone(&active_session);
+    let sig_ref = cli_signaling_url.clone();
+    window.on_refresh_trusted_requested(move || {
+        spawn_probe_trusted_hosts(
+            weak_refresh.clone(),
+            Arc::clone(&probe_cache_ref),
+            Arc::clone(&probe_flag_ref),
+            Arc::clone(&sess_ref),
+            sig_ref.clone(),
+        );
+    });
+
+    let weak_remove = window.as_weak();
+    let remove_cache = Arc::clone(&online_cache);
+    window.on_remove_trusted_requested(move |device_id| {
+        let mut store = KeyringTrustStore::default();
+        if let Err(err) = store.remove_trusted_host(device_id.as_str()) {
+            tracing::warn!(session_id = "auth", event = "remove_trusted_host_failed", error = %err, "Failed removing trusted host");
+            return;
+        }
+        remove_cache.lock().remove(device_id.as_str());
+        let rows = load_trusted_host_rows(&remove_cache.lock(), false);
+        if let Some(win) = weak_remove.upgrade() {
+            set_trusted_hosts_model(&win, rows);
+        }
+    });
 
     let weak_lan = window.as_weak();
     let sess_lan = Arc::clone(&active_session);
     let surf_lan = Arc::clone(&surface);
+    let cache_lan = Arc::clone(&online_cache);
     let sig_override_lan = cli_signaling_url.clone();
     window.on_connect_lan_requested(move |addr_text| {
         let Some(win) = weak_lan.upgrade() else {
@@ -1257,7 +1560,12 @@ fn main() -> Result<()> {
                     old.shutdown();
                 }
                 apply_session_state(&win, &SessionState::Connecting);
-                let handle = start_client_session(target, weak_lan.clone(), Arc::clone(&surf_lan));
+                let handle = start_client_session(
+                    target,
+                    weak_lan.clone(),
+                    Arc::clone(&surf_lan),
+                    Arc::clone(&cache_lan),
+                );
                 *sess_lan.lock() = Some(handle);
             }
             Err(err) => {
@@ -1266,9 +1574,52 @@ fn main() -> Result<()> {
         }
     });
 
+    let weak_trusted_conn = window.as_weak();
+    let sess_trusted = Arc::clone(&active_session);
+    let surf_trusted = Arc::clone(&surface);
+    let cache_trusted = Arc::clone(&online_cache);
+    let sig_trusted = cli_signaling_url.clone();
+    window.on_connect_trusted_requested(move |device_id| {
+        let Some(win) = weak_trusted_conn.upgrade() else {
+            return;
+        };
+        let store = KeyringTrustStore::default();
+        let Ok(Some(th)) = store.get_trusted_host(device_id.as_str()) else {
+            apply_session_state(
+                &win,
+                &SessionState::Error("Không tìm thấy thiết bị tin cậy này".into()),
+            );
+            set_trusted_hosts_model(&win, load_trusted_host_rows(&cache_trusted.lock(), false));
+            return;
+        };
+        if let Some(old) = sess_trusted.lock().take() {
+            old.shutdown();
+        }
+        win.set_room_id(th.room_id.clone().into());
+        win.set_pairing_code("".into());
+        apply_session_state(&win, &SessionState::Connecting);
+        let room = th.room_id.clone();
+        let handle = start_client_session(
+            ClientTarget::WebRtc {
+                signaling_url_override: sig_trusted.clone(),
+                room,
+                pairing_code: String::new(),
+                trusted_host: Some(th),
+                requested_bitrate_kbps: cli_bitrate_kbps,
+                force_relay: cli_force_relay,
+                stun_only: cli_stun_only,
+            },
+            weak_trusted_conn.clone(),
+            Arc::clone(&surf_trusted),
+            Arc::clone(&cache_trusted),
+        );
+        *sess_trusted.lock() = Some(handle);
+    });
+
     let weak_webrtc = window.as_weak();
     let sess_webrtc = Arc::clone(&active_session);
     let surf_webrtc = Arc::clone(&surface);
+    let cache_webrtc = Arc::clone(&online_cache);
     let sig_override_webrtc = cli_signaling_url.clone();
     window.on_connect_webrtc_requested(move |room_text, code_text| {
         let Some(win) = weak_webrtc.upgrade() else {
@@ -1299,12 +1650,14 @@ fn main() -> Result<()> {
                 signaling_url_override: sig_override_webrtc.clone(),
                 room,
                 pairing_code,
+                trusted_host: None,
                 requested_bitrate_kbps: cli_bitrate_kbps,
                 force_relay: cli_force_relay,
                 stun_only: cli_stun_only,
             },
             weak_webrtc.clone(),
             Arc::clone(&surf_webrtc),
+            Arc::clone(&cache_webrtc),
         );
         *sess_webrtc.lock() = Some(handle);
     });
@@ -1332,27 +1685,39 @@ fn main() -> Result<()> {
         apply_session_state(&window, &SessionState::Connecting);
         let handle = start_client_session(
             ClientTarget::WebRtc {
-                signaling_url_override: cli_signaling_url,
+                signaling_url_override: cli_signaling_url.clone(),
                 room,
                 pairing_code,
+                trusted_host: None,
                 requested_bitrate_kbps: cli_bitrate_kbps,
                 force_relay: cli_force_relay,
                 stun_only: cli_stun_only,
             },
             window.as_weak(),
             Arc::clone(&surface),
+            Arc::clone(&online_cache),
         );
         *active_session.lock() = Some(handle);
     }
 
     let weak_disconnect = window.as_weak();
     let sess_disconnect = Arc::clone(&active_session);
+    let cache_disc = Arc::clone(&online_cache);
+    let probe_disc = Arc::clone(&probing_flag);
+    let sig_disc = cli_signaling_url;
     window.on_disconnect_requested(move || {
         if let Some(old) = sess_disconnect.lock().take() {
             old.shutdown();
         }
         if let Some(win) = weak_disconnect.upgrade() {
             apply_session_state(&win, &SessionState::Disconnected);
+            spawn_probe_trusted_hosts(
+                weak_disconnect.clone(),
+                Arc::clone(&cache_disc),
+                Arc::clone(&probe_disc),
+                Arc::clone(&sess_disconnect),
+                sig_disc.clone(),
+            );
         }
     });
 

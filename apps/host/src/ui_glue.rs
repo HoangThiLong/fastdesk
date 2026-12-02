@@ -1,17 +1,19 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use fastdesk_core::{pubkey_fingerprint, KeyringTrustStore, TrustStore};
 use fastdesk_network::{clamp_video_bitrate_bps, NetworkInterfaceInfo};
 use fastdesk_ui::{
     bitrate_kbps_from_index, copy_to_clipboard, format_ui_error, index_from_bitrate_kbps,
-    MainWindow,
+    set_host_trusted_clients_model, MainWindow, TrustedDeviceRow,
 };
 use parking_lot::Mutex;
 use slint::{ComponentHandle, Weak};
 use tokio::sync::{mpsc, Notify};
 
 use crate::{
-    generate_pairing_code, generate_room_id, run_host_webrtc, HostUiEvent, WebRtcHostArgs,
+    generate_pairing_code, generate_room_id, persistent_host_room_id, run_host_webrtc,
+    HostTrustDecision, HostUiEvent, WebRtcHostArgs,
 };
 
 /// Owns the running Host background thread and cancellation signals.
@@ -19,12 +21,17 @@ pub struct HostSessionHandle {
     stop: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
     enable_input: Arc<AtomicBool>,
+    trust_decision_tx: mpsc::UnboundedSender<HostTrustDecision>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl HostSessionHandle {
     pub fn set_allow_control(&self, allowed: bool) {
         self.enable_input.store(allowed, Ordering::Relaxed);
+    }
+
+    pub fn send_trust_decision(&self, decision: HostTrustDecision) {
+        let _ = self.trust_decision_tx.send(decision);
     }
 
     pub fn shutdown(mut self) {
@@ -34,6 +41,28 @@ impl HostSessionHandle {
             let _ = handle.join();
         }
     }
+}
+
+fn load_host_trusted_rows() -> Vec<TrustedDeviceRow> {
+    let store = KeyringTrustStore::default();
+    let Ok(devices) = store.list_devices() else {
+        return Vec::new();
+    };
+    devices
+        .into_iter()
+        .filter(|d| !d.revoked)
+        .map(|d| {
+            let fp = pubkey_fingerprint(&d.pubkey_hex).unwrap_or_else(|_| d.device_id.clone());
+            TrustedDeviceRow {
+                device_id: d.device_id.into(),
+                name: d.name.into(),
+                fingerprint: fp.into(),
+                room_id: "".into(),
+                online: false,
+                status_text: "Tin cậy".into(),
+            }
+        })
+        .collect()
 }
 
 /// Wires the Slint `HostView` callbacks on `window` to `run_host_webrtc`.
@@ -46,10 +75,11 @@ pub fn wire_host_ui(
 ) -> Arc<Mutex<Option<HostSessionHandle>>> {
     let active_host: Arc<Mutex<Option<HostSessionHandle>>> = Arc::new(Mutex::new(None));
 
-    window.set_host_room_id(generate_room_id().into());
+    window.set_host_room_id(persistent_host_room_id().into());
     window.set_host_pairing_code(generate_pairing_code().into());
     window.set_host_bitrate_index(index_from_bitrate_kbps(3000));
     window.set_host_allow_control(false);
+    set_host_trusted_clients_model(window, load_host_trusted_rows());
 
     let weak_regen = window.as_weak();
     window.on_host_regenerate_requested(move || {
@@ -80,6 +110,35 @@ pub fn wire_host_ui(
     window.on_host_allow_control_toggled(move |allowed| {
         if let Some(sess) = host_toggle.lock().as_ref() {
             sess.set_allow_control(allowed);
+        }
+    });
+
+    let weak_trust = window.as_weak();
+    let host_trust = Arc::clone(&active_host);
+    window.on_host_trust_decision(move |approved| {
+        if let Some(win) = weak_trust.upgrade() {
+            win.set_host_trust_prompt_visible(false);
+            win.set_host_trust_prompt_device_id("".into());
+            win.set_host_trust_prompt_name("".into());
+            win.set_host_trust_prompt_fingerprint("".into());
+        }
+        if let Some(sess) = host_trust.lock().as_ref() {
+            let dec = if approved {
+                HostTrustDecision::Approve
+            } else {
+                HostTrustDecision::Reject
+            };
+            sess.send_trust_decision(dec);
+        }
+    });
+
+    let weak_revoke = window.as_weak();
+    window.on_host_revoke_client_requested(move |device_id| {
+        let mut store = KeyringTrustStore::default();
+        if store.remove_device(device_id.as_str()).is_ok() {
+            if let Some(win) = weak_revoke.upgrade() {
+                set_host_trusted_clients_model(&win, load_host_trusted_rows());
+            }
         }
     });
 
@@ -116,9 +175,11 @@ pub fn wire_host_ui(
         let stop_notify = Arc::new(Notify::new());
         let enable_input_flag = Arc::new(AtomicBool::new(allow_control));
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let (trust_tx, trust_rx) = mpsc::unbounded_channel();
 
         win.set_host_running(true);
         win.set_host_metrics_text("".into());
+        win.set_host_trust_prompt_visible(false);
         win.set_error_message("".into());
         win.set_status_code("connecting".into());
         win.set_status_label("Đang kết nối...".into());
@@ -170,6 +231,25 @@ pub fn wire_host_ui(
                                     win.set_status_label(route_label.into());
                                     win.set_error_message("".into());
                                 }
+                                HostUiEvent::TrustPrompt {
+                                    device_id,
+                                    device_name,
+                                    pubkey_fingerprint,
+                                } => {
+                                    win.set_host_trust_prompt_device_id(device_id.into());
+                                    win.set_host_trust_prompt_name(device_name.into());
+                                    win.set_host_trust_prompt_fingerprint(pubkey_fingerprint.into());
+                                    win.set_host_trust_prompt_visible(true);
+                                }
+                                HostUiEvent::ClearTrustPrompt => {
+                                    win.set_host_trust_prompt_visible(false);
+                                    win.set_host_trust_prompt_device_id("".into());
+                                    win.set_host_trust_prompt_name("".into());
+                                    win.set_host_trust_prompt_fingerprint("".into());
+                                }
+                                HostUiEvent::TrustedClientsUpdated => {
+                                    set_host_trusted_clients_model(&win, load_host_trusted_rows());
+                                }
                                 HostUiEvent::Metrics(m) => {
                                     let txt = format!(
                                         "session_metrics (30s): FPS {} · Bitrate {} kbps · Dropped {} · RAM {:.1} MB",
@@ -208,6 +288,7 @@ pub fn wire_host_ui(
                     stop_notify: Some(notify_bg),
                     enable_input_flag: Some(input_bg),
                     event_tx: Some(ev_tx),
+                    trust_decision_rx: Some(trust_rx),
                 })
                 .await;
 
@@ -239,6 +320,7 @@ pub fn wire_host_ui(
             stop,
             stop_notify,
             enable_input: enable_input_flag,
+            trust_decision_tx: trust_tx,
             thread: Some(thread),
         });
     });
@@ -252,6 +334,7 @@ pub fn wire_host_ui(
         if let Some(win) = weak_stop.upgrade() {
             win.set_host_running(false);
             win.set_host_metrics_text("".into());
+            win.set_host_trust_prompt_visible(false);
             win.set_status_code("idle".into());
             win.set_status_label("Chưa kết nối".into());
             win.set_error_message("".into());

@@ -106,6 +106,7 @@ fn main() -> Result<()> {
                 stop_notify: None,
                 enable_input_flag: None,
                 event_tx: None,
+                trust_decision_rx: None,
             })
             .await;
         }

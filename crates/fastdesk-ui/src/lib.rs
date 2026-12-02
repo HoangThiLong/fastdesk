@@ -1,7 +1,17 @@
 use fastdesk_core::{process_working_set_mb, SessionMetrics, SessionState};
-use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 slint::include_modules!();
+
+/// Updates the Client view's trusted hosts list model.
+pub fn set_trusted_hosts_model(window: &MainWindow, rows: Vec<TrustedDeviceRow>) {
+    window.set_trusted_devices(ModelRc::new(VecModel::from(rows)));
+}
+
+/// Updates the Host view's trusted clients list model.
+pub fn set_host_trusted_clients_model(window: &MainWindow, rows: Vec<TrustedDeviceRow>) {
+    window.set_host_trusted_clients(ModelRc::new(VecModel::from(rows)));
+}
 
 /// Supported WebRTC target bitrates (kbps) exposed in the UI dropdown.
 pub const BITRATE_PRESETS_KBPS: [u32; 4] = [1500, 3000, 5000, 8000];

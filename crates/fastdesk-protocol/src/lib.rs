@@ -91,6 +91,15 @@ pub enum WireMessage {
     InputHeartbeat {
         seq: u32,
     },
+    /// Delivered by Host over DTLS-encrypted `input-reliable` after user approves trusting
+    /// the connected Client device.
+    TrustGrant {
+        host_device_id: String,
+        host_name: String,
+        host_pubkey_hex: String,
+        room_id: String,
+        issued_token: String,
+    },
 }
 
 /// Serializes a `WireMessage` into `out` without allocating if capacity suffices.
@@ -215,6 +224,13 @@ mod tests {
             WireMessage::InputAck { seq: 99 },
             WireMessage::SetBitrate { bitrate_kbps: 5000 },
             WireMessage::InputHeartbeat { seq: 42 },
+            WireMessage::TrustGrant {
+                host_device_id: "0123456789abcdef0123456789abcdef".into(),
+                host_name: "Home-Desktop".into(),
+                host_pubkey_hex: "aa".repeat(32),
+                room_id: "fd-012345".into(),
+                issued_token: "secret-tok".into(),
+            },
         ];
 
         let mut scratch = Vec::with_capacity(64);

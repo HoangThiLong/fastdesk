@@ -9,8 +9,11 @@ use anyhow::Result;
 use fastdesk_capture::{DxgiCapturer, ScreenCapturer};
 use fastdesk_codec::{EncodedFrame, OpenH264Encoder, VideoConfig, VideoEncoder};
 use fastdesk_core::{
-    process_working_set_mb, AppConfig, DeviceIdentity, HeartbeatTracker, LatestQueue,
-    LocalRuntimeConfig, PairingChallenge, PairingVerifyResult, SessionMetrics,
+    build_probe_response_payload, current_unix_secs, load_or_create_persistent_identity,
+    local_device_name, process_working_set_mb, pubkey_fingerprint, verify_device_id_matches_pubkey,
+    verify_trusted_auth_token, AppConfig, DeviceIdentity, HeartbeatTracker, KeyringTrustStore,
+    LatestQueue, LocalRuntimeConfig, PairingChallenge, PairingVerifyResult, SessionMetrics,
+    TrustStore,
 };
 use fastdesk_input::{InputInjector, Win32InputInjector};
 use fastdesk_network::{
@@ -21,12 +24,28 @@ use fastdesk_network::{
 use fastdesk_protocol::{SignalingMessage, WireMessage};
 use tokio::sync::{mpsc, Notify};
 
+/// Host UI decision for trusting the currently connected Client device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostTrustDecision {
+    Approve,
+    Reject,
+}
+
 /// Lifecycle and telemetry events emitted by the Host runner for GUI updates.
 #[derive(Debug, Clone)]
 pub enum HostUiEvent {
     WaitingForClient,
     Connecting,
-    Connected { route_label: String },
+    Connected {
+        route_label: String,
+    },
+    TrustPrompt {
+        device_id: String,
+        device_name: String,
+        pubkey_fingerprint: String,
+    },
+    ClearTrustPrompt,
+    TrustedClientsUpdated,
     Metrics(SessionMetrics),
     Stopped,
     Error(String),
@@ -48,9 +67,16 @@ pub struct WebRtcHostArgs {
     pub stop_notify: Option<Arc<Notify>>,
     pub enable_input_flag: Option<Arc<AtomicBool>>,
     pub event_tx: Option<mpsc::UnboundedSender<HostUiEvent>>,
+    pub trust_decision_rx: Option<mpsc::UnboundedReceiver<HostTrustDecision>>,
 }
 
-/// Generates a short lowercase room identifier like `fd-a1b2c3`.
+/// Returns the deterministic personal Room ID derived from this machine's persistent `DeviceIdentity`.
+pub fn persistent_host_room_id() -> String {
+    let id = load_or_create_persistent_identity().device_id();
+    format!("fd-{}", &id[..6])
+}
+
+/// Generates a short random room identifier like `fd-a1b2c3` (for one-time rooms).
 pub fn generate_room_id() -> String {
     let id = DeviceIdentity::generate().device_id();
     format!("fd-{}", &id[..6])
@@ -645,7 +671,7 @@ fn emit_host_event(tx: &Option<mpsc::UnboundedSender<HostUiEvent>>, ev: HostUiEv
     }
 }
 
-pub async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
+pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
     let stop_flag = args
         .stop
         .clone()
@@ -733,9 +759,17 @@ pub async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
     }
 
     let _keep_relay_alive = &local_relay;
-    let host_identity = DeviceIdentity::generate();
+    let host_identity = load_or_create_persistent_identity();
+    let host_name = local_device_name();
     let mut injector = Win32InputInjector::new(true);
     let mut next_session_id = 1u64;
+
+    struct AcceptedClientInfo {
+        device_id: String,
+        name: String,
+        pubkey_hex: String,
+        already_trusted: bool,
+    }
 
     while !stop_flag.load(Ordering::Relaxed) {
         let mut challenge = PairingChallenge::generate(Instant::now());
@@ -795,7 +829,10 @@ pub async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
 
         let mut fixed_attempts_left = 5u8;
         let challenge_created = Instant::now();
-        let client_pubkey = loop {
+        let mut register_keepalive = tokio::time::interval(Duration::from_secs(90));
+        register_keepalive.tick().await;
+
+        let accepted_client = loop {
             let msg = tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
                     emit_host_event(&event_tx, HostUiEvent::Stopped);
@@ -805,123 +842,230 @@ pub async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
                     emit_host_event(&event_tx, HostUiEvent::Stopped);
                     return Ok(());
                 }
+                _ = register_keepalive.tick() => {
+                    // Refresh room activity on Worker without altering local 6-digit code TTL,
+                    // keeping Host reachable for 1-tap trusted reconnects.
+                    let _ = signaling
+                        .send(&SignalingMessage::RegisterHost {
+                            host_id: host_identity.device_id(),
+                            host_pubkey_hex: host_identity.public_key_hex(),
+                        })
+                        .await;
+                    continue;
+                }
                 res = signaling.recv() => match res {
                     Ok(Some(m)) => m,
-                    Ok(None) => break String::new(),
+                    Ok(None) => break None,
                     Err(err) => {
                         tracing::warn!(session_id = "signaling", event = "signaling_recv_err", error = %err, "Signaling stream error");
                         emit_host_event(&event_tx, HostUiEvent::Error(format!("Signaling: {err}")));
-                        break String::new();
+                        break None;
                     }
                 }
             };
 
-            if let SignalingMessage::PairRequest {
-                client_pubkey_hex,
-                pairing_code,
-                ..
-            } = msg
-            {
-                let accepted = if let Some(expected) = &args.fixed_code {
-                    if challenge_created.elapsed() > Duration::from_secs(120) {
-                        let _ = signaling
-                            .send(&SignalingMessage::PairResult {
-                                accepted: false,
-                                reason: "Pairing code expired (120s TTL)".into(),
-                                issued_token: String::new(),
-                                host_pubkey_hex: String::new(),
-                            })
-                            .await;
-                        emit_host_event(
-                            &event_tx,
-                            HostUiEvent::Error("Mã 6 số đã hết hạn (120s)".into()),
-                        );
-                        break String::new();
-                    } else if verify_fixed_code_ct(expected, &pairing_code) {
-                        true
-                    } else {
-                        fixed_attempts_left = fixed_attempts_left.saturating_sub(1);
-                        let locked = fixed_attempts_left == 0;
-                        let _ = signaling
-                            .send(&SignalingMessage::PairResult {
-                                accepted: false,
-                                reason: if locked {
-                                    "Locked after 5 failed pairing attempts".into()
-                                } else {
-                                    format!("Invalid pairing code ({fixed_attempts_left} attempts left)")
-                                },
-                                issued_token: String::new(),
-                                host_pubkey_hex: String::new(),
-                            })
-                            .await;
-                        if locked {
-                            break String::new();
-                        }
-                        false
-                    }
-                } else {
-                    match challenge.verify(&pairing_code, Instant::now()) {
-                        PairingVerifyResult::Accepted => true,
-                        PairingVerifyResult::InvalidCode { attempts_left } => {
-                            let _ = signaling
-                                .send(&SignalingMessage::PairResult {
-                                    accepted: false,
-                                    reason: format!(
-                                        "Invalid pairing code ({attempts_left} attempts left)"
-                                    ),
-                                    issued_token: String::new(),
-                                    host_pubkey_hex: String::new(),
-                                })
-                                .await;
-                            false
-                        }
-                        PairingVerifyResult::Expired => {
-                            let _ = signaling
-                                .send(&SignalingMessage::PairResult {
-                                    accepted: false,
-                                    reason: "Pairing code expired".into(),
-                                    issued_token: String::new(),
-                                    host_pubkey_hex: String::new(),
-                                })
-                                .await;
-                            break String::new();
-                        }
-                        PairingVerifyResult::Locked => {
-                            let _ = signaling
-                                .send(&SignalingMessage::PairResult {
-                                    accepted: false,
-                                    reason: "Pairing locked".into(),
-                                    issued_token: String::new(),
-                                    host_pubkey_hex: String::new(),
-                                })
-                                .await;
-                            break String::new();
-                        }
-                    }
-                };
-
-                if accepted {
-                    emit_host_event(&event_tx, HostUiEvent::Connecting);
-                    signaling
-                        .send(&SignalingMessage::PairResult {
-                            accepted: true,
-                            reason: String::new(),
-                            issued_token: "task4-session".into(),
-                            host_pubkey_hex: host_identity.public_key_hex(),
+            match msg {
+                SignalingMessage::IceCandidate { candidate, .. }
+                    if candidate.starts_with("fastdesk-probe:") =>
+                {
+                    let nonce = candidate.trim_start_matches("fastdesk-probe:");
+                    let pong = build_probe_response_payload(&host_identity, nonce, &host_name);
+                    let _ = signaling
+                        .send(&SignalingMessage::IceCandidate {
+                            candidate: pong,
+                            sdp_mid: Some(host_identity.device_id()),
+                            sdp_mline_index: None,
                         })
-                        .await?;
-                    break client_pubkey_hex;
+                        .await;
                 }
+                SignalingMessage::PairRequest {
+                    device_id,
+                    device_name,
+                    client_pubkey_hex,
+                    pairing_code,
+                    auth_token,
+                } => {
+                    if !verify_device_id_matches_pubkey(&device_id, &client_pubkey_hex)
+                        .unwrap_or(false)
+                    {
+                        tracing::warn!(
+                            session_id = "auth",
+                            event = "pair_rejected_identity_mismatch",
+                            device_id = %device_id,
+                            "Rejected PairRequest: device_id does not match client_pubkey_hex"
+                        );
+                        let _ = signaling
+                            .send(&SignalingMessage::PairResult {
+                                accepted: false,
+                                reason: "Định danh thiết bị không khớp khóa công khai".into(),
+                                issued_token: String::new(),
+                                host_pubkey_hex: String::new(),
+                            })
+                            .await;
+                        continue;
+                    }
+
+                    let store = KeyringTrustStore::default();
+                    let mut trusted_ok = false;
+                    if !auth_token.trim().is_empty() {
+                        match verify_trusted_auth_token(
+                            &auth_token,
+                            &device_id,
+                            &client_pubkey_hex,
+                            &args.room,
+                            &host_identity.public_key_hex(),
+                            current_unix_secs(),
+                            &store,
+                        ) {
+                            Ok(true) => {
+                                trusted_ok = true;
+                            }
+                            Ok(false) | Err(_) => {
+                                tracing::warn!(
+                                    session_id = "auth",
+                                    event = "trusted_auth_failed",
+                                    device_id = %device_id,
+                                    "Trusted auth token invalid/revoked/mismatched"
+                                );
+                                if pairing_code.trim().is_empty() {
+                                    let _ = signaling
+                                        .send(&SignalingMessage::PairResult {
+                                            accepted: false,
+                                            reason: "Thiết bị chưa được tin cậy hoặc khóa không khớp — hãy nhập mã 6 số".into(),
+                                            issued_token: String::new(),
+                                            host_pubkey_hex: String::new(),
+                                        })
+                                        .await;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    let (accepted, via_trust) = if trusted_ok {
+                        (true, true)
+                    } else if let Some(expected) = &args.fixed_code {
+                        if challenge_created.elapsed() > Duration::from_secs(120) {
+                            let _ = signaling
+                                .send(&SignalingMessage::PairResult {
+                                    accepted: false,
+                                    reason: "Pairing code expired (120s TTL)".into(),
+                                    issued_token: String::new(),
+                                    host_pubkey_hex: String::new(),
+                                })
+                                .await;
+                            emit_host_event(
+                                &event_tx,
+                                HostUiEvent::Error("Mã 6 số đã hết hạn (120s)".into()),
+                            );
+                            break None;
+                        } else if verify_fixed_code_ct(expected, &pairing_code) {
+                            (true, false)
+                        } else {
+                            fixed_attempts_left = fixed_attempts_left.saturating_sub(1);
+                            let locked = fixed_attempts_left == 0;
+                            let _ = signaling
+                                .send(&SignalingMessage::PairResult {
+                                    accepted: false,
+                                    reason: if locked {
+                                        "Locked after 5 failed pairing attempts".into()
+                                    } else {
+                                        format!(
+                                            "Invalid pairing code ({fixed_attempts_left} attempts left)"
+                                        )
+                                    },
+                                    issued_token: String::new(),
+                                    host_pubkey_hex: String::new(),
+                                })
+                                .await;
+                            if locked {
+                                break None;
+                            }
+                            (false, false)
+                        }
+                    } else {
+                        match challenge.verify(&pairing_code, Instant::now()) {
+                            PairingVerifyResult::Accepted => (true, false),
+                            PairingVerifyResult::InvalidCode { attempts_left } => {
+                                let _ = signaling
+                                    .send(&SignalingMessage::PairResult {
+                                        accepted: false,
+                                        reason: format!(
+                                            "Invalid pairing code ({attempts_left} attempts left)"
+                                        ),
+                                        issued_token: String::new(),
+                                        host_pubkey_hex: String::new(),
+                                    })
+                                    .await;
+                                (false, false)
+                            }
+                            PairingVerifyResult::Expired => {
+                                let _ = signaling
+                                    .send(&SignalingMessage::PairResult {
+                                        accepted: false,
+                                        reason: "Pairing code expired".into(),
+                                        issued_token: String::new(),
+                                        host_pubkey_hex: String::new(),
+                                    })
+                                    .await;
+                                break None;
+                            }
+                            PairingVerifyResult::Locked => {
+                                let _ = signaling
+                                    .send(&SignalingMessage::PairResult {
+                                        accepted: false,
+                                        reason: "Pairing locked".into(),
+                                        issued_token: String::new(),
+                                        host_pubkey_hex: String::new(),
+                                    })
+                                    .await;
+                                break None;
+                            }
+                        }
+                    };
+
+                    if accepted {
+                        let already_trusted = via_trust
+                            || store
+                                .is_device_trusted_pubkey(&device_id, &client_pubkey_hex)
+                                .unwrap_or(false);
+                        let clean_name = if device_name.trim().is_empty() {
+                            format!("Client-{}", &device_id[..6.min(device_id.len())])
+                        } else {
+                            device_name.trim().to_string()
+                        };
+                        emit_host_event(&event_tx, HostUiEvent::Connecting);
+                        signaling
+                            .send(&SignalingMessage::PairResult {
+                                accepted: true,
+                                reason: String::new(),
+                                issued_token: if via_trust {
+                                    "trusted-session".into()
+                                } else {
+                                    "task4-session".into()
+                                },
+                                host_pubkey_hex: host_identity.public_key_hex(),
+                            })
+                            .await?;
+                        break Some(AcceptedClientInfo {
+                            device_id,
+                            name: clean_name,
+                            pubkey_hex: client_pubkey_hex,
+                            already_trusted,
+                        });
+                    }
+                }
+                _ => {}
             }
         };
 
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
-        if client_pubkey.is_empty() {
+        let Some(client_info) = accepted_client else {
             tokio::time::sleep(Duration::from_millis(500)).await;
             continue;
-        }
+        };
 
         let transport = Arc::new(
             WebRtcTransport::new(&runtime_cfg, args.force_relay, udp_addrs.clone()).await?,
@@ -936,7 +1080,7 @@ pub async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
             res = transport.establish_as_offerer(
                 &mut signaling,
                 &host_identity,
-                &client_pubkey,
+                &client_info.pubkey_hex,
                 Duration::from_secs(30),
             ) => res
         };
@@ -962,6 +1106,22 @@ pub async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
         while !transport.input_channels_ready() && Instant::now() < dc_deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+
+        let mut pending_trust_client = if !client_info.already_trusted && event_tx.is_some() {
+            let fp = pubkey_fingerprint(&client_info.pubkey_hex)
+                .unwrap_or_else(|_| client_info.device_id.clone());
+            emit_host_event(
+                &event_tx,
+                HostUiEvent::TrustPrompt {
+                    device_id: client_info.device_id.clone(),
+                    device_name: client_info.name.clone(),
+                    pubkey_fingerprint: fp,
+                },
+            );
+            Some(client_info)
+        } else {
+            None
+        };
 
         let session_id = next_session_id;
         next_session_id = next_session_id.wrapping_add(1);
@@ -1068,6 +1228,41 @@ pub async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
                     exit_app = true;
                     break;
                 }
+                decision = async {
+                    match args.trust_decision_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(dec) = decision {
+                        if let Some(peer) = pending_trust_client.take() {
+                            if dec == HostTrustDecision::Approve {
+                                let mut store = KeyringTrustStore::default();
+                                match store.issue_and_store_token(&peer.device_id, &peer.name, &peer.pubkey_hex) {
+                                    Ok(raw_token) => {
+                                        let grant = WireMessage::TrustGrant {
+                                            host_device_id: host_identity.device_id(),
+                                            host_name: host_name.clone(),
+                                            host_pubkey_hex: host_identity.public_key_hex(),
+                                            room_id: args.room.clone(),
+                                            issued_token: raw_token.to_string(),
+                                        };
+                                        if let Err(err) = transport.send_control(&grant).await {
+                                            tracing::warn!(session_id, event = "trust_grant_send_failed", error = %err, "Failed sending TrustGrant");
+                                        } else {
+                                            tracing::info!(session_id, event = "device_trusted_by_host", peer_id = %peer.device_id, "Trusted client saved and TrustGrant delivered");
+                                        }
+                                        emit_host_event(&event_tx, HostUiEvent::TrustedClientsUpdated);
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(session_id, event = "trust_store_write_failed", error = %err, "Failed storing trusted client in KeyringTrustStore");
+                                        emit_host_event(&event_tx, HostUiEvent::Error(format!("Lưu thiết bị tin cậy thất bại: {err}")));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 _ = metrics_tick.tick() => {
                     let frames = frames_sent.swap(0, Ordering::Relaxed);
                     let bytes = bytes_sent.swap(0, Ordering::Relaxed);
@@ -1167,6 +1362,7 @@ pub async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
 
         let _ = injector.release_all();
         stop.store(true, Ordering::Relaxed);
+        emit_host_event(&event_tx, HostUiEvent::ClearTrustPrompt);
         notify_send.notify_waiters();
         let _ = tokio::task::spawn_blocking(move || {
             let _ = capture_thread.join();

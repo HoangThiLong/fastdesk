@@ -14,13 +14,31 @@ use tracing_subscriber::layer::{Context, Filter};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 
-pub use auth::{DeviceIdentity, PairingChallenge, PairingVerifyResult};
+pub use auth::{
+    build_probe_response_payload, build_trusted_auth_token, current_unix_secs,
+    derive_device_id_from_pubkey, pubkey_fingerprint, verify_device_id_matches_pubkey,
+    verify_probe_response_payload, verify_trusted_auth_token, DeviceIdentity, PairingChallenge,
+    PairingVerifyResult, TRUST_AUTH_WINDOW_SECS,
+};
 pub use config::{IceTransportPolicy, LocalRuntimeConfig, TurnConfig};
 pub use session::{
     process_working_set_mb, HeartbeatTracker, LatestQueue, MetricsAggregator, SessionFsm,
     SessionMetrics,
 };
-pub use trust_store::{InMemoryTrustStore, KeyringTrustStore, TrustStore, TrustedDevice};
+pub use trust_store::{
+    load_or_create_persistent_identity, ClientTrustStore, InMemoryTrustStore, KeyringTrustStore,
+    TrustStore, TrustedDevice, TrustedHost,
+};
+
+/// Returns the local human-readable machine name (`COMPUTERNAME`/`HOSTNAME` fallback `"FastDesk-PC"`).
+pub fn local_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "FastDesk-PC".to_string())
+}
 
 /// Top-level error type for FastDesk session orchestration and configuration.
 #[derive(Debug, Error)]
