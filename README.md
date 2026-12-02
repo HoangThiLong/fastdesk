@@ -10,17 +10,23 @@ Native Windows remote desktop / PC streaming application built with **Rust + Sli
 
 ### Week 1 Scope (720p30 LAN Vertical Slice)
 
-- **Host (`apps/host` → `fastdesk-host.exe`):** DXGI Desktop Duplication capture + D3D11 GPU downscale to `1280x720`, OpenH264 720p30 encode, UDP streaming, and optional Win32 `SendInput` injection.
-- **Client (`apps/client` → `fastdesk-client.exe`):** Slint dark-mode UI (`ConnectView` / `StreamView`), UDP reassembly, OpenH264 decode, FPS & RTT display, mouse/wheel/keyboard forwarding.
+- **Host (`apps/host` → `fastdesk-host.exe`):** DXGI Desktop Duplication capture + D3D11 GPU downscale to `1280x720`, OpenH264 720p30 encode (configurable bitrate `1500`–`8000` kbps), LAN UDP & WebRTC (ICE/STUN/TURN) streaming, and optional Win32 `SendInput` injection.
+- **Client (`apps/client` → `fastdesk-client.exe`):** Unified Slint dark-mode UI (`HomeView` → `HostView` / `ClientView` → `StreamView`) for both hosting and connecting, WebRTC P2P/Relay + LAN UDP support, OpenH264 decode, live route/FPS/Bitrate/RTT/Dropped/RAM metrics, and mouse/wheel/keyboard forwarding.
 - **Shared Crates (`crates/`):**
   - `fastdesk-core`: `SessionFsm`, `HeartbeatTracker`, `MetricsAggregator`, `LatestQueue`, `AppConfig`, `tracing` setup.
-  - `fastdesk-protocol`: `WireMessage`, `InputEvent`, `postcard` serialization, letterbox coordinate mapping.
+  - `fastdesk-protocol`: `WireMessage`, `InputEvent`, `InputHeartbeat`, `postcard` serialization, letterbox coordinate mapping.
   - `fastdesk-capture`: `ScreenCapturer` trait + `DxgiCapturer` + D3D11 `VideoProcessorBlt` downscaler.
   - `fastdesk-codec`: `VideoEncoder` / `VideoDecoder` traits + `OpenH264Encoder` / `OpenH264Decoder`.
-  - `fastdesk-input`: `InputInjector` trait + `Win32InputInjector` + VK/scancode keymap + stuck-key guard.
-  - `fastdesk-network`: `SessionTransport` trait + `LanUdpTransport`, packetizer (`<= 1200B`), reassembler.
+  - `fastdesk-input`: `InputInjector` trait + `Win32InputInjector` + VK/scancode keymap + `MouseMoveCoalescer` (16 ms) + `MouseButtonGuard` (200 ms hold safety-net) + stuck-key guard.
+  - `fastdesk-network`: `SessionTransport` trait + `LanUdpTransport` + `WebRtcTransport` (dual input DataChannels: `input-unreliable` for `MouseMove`/`MouseWheel`/`InputHeartbeat` and `input-reliable` for `MouseButton`/`KeyEvent`/`Control`, plus 200 ms button watchdog), packetizer (`<= 1200B`), reassembler.
   - `fastdesk-ui`: Slint `MainWindow` bindings & `VideoSurface`.
-- **Tests (`tests/lan_loopback_e2e.rs`):** Automated loopback UDP video + input integration test.
+- **Tests (`tests/lan_loopback_e2e.rs`, `tests/webrtc_loopback_e2e.rs`, `crates/fastdesk-network/tests/`):** Automated loopback UDP, WebRTC signaling/video/input, and 10% packet-loss / 300 ms button-release simulation tests.
+
+### Recent Updates (WebRTC, Unified UI & Input Reliability)
+
+- **Unified Host & Client UI (`HomeView` / `HostView` / `ClientView` / `StreamView`):** Single dark-mode flow for both hosting (auto-generated Room ID & 6-digit code, bitrate preset `1500`/`3000`/`5000`/`8000` kbps, `Enable input` toggle) and connecting, with live connection state (`Direct P2P` / `Relay` / error details) and bottom metrics bar. CLI flags (`--webrtc`, `--room`, `--code`, `--bitrate-kbps`, `--enable-input`) remain supported.
+- **Low-Latency Input Optimization:** Split WebRTC input into `input-unreliable` (`unordered, max_retransmits=0`) for `MouseMove`/`MouseWheel` with 16 ms coalescing + 100 ms `InputHeartbeat`, and `input-reliable` (`ordered, reliable`) for `MouseButton`/`KeyEvent`/`Control`.
+- **Mouse Button Release Fix:** Prevented reliable `MouseButton::Up` drops under queue pressure, flushed coalesced `MouseMove` both before and after `MouseButton::Released` (resetting the 16 ms cooldown), and added a 200 ms `Down -> Up` safety-net auto-release on Host.
 
 ### Build Prerequisites (Windows 10/11 x64)
 
@@ -86,17 +92,23 @@ Every 30 seconds during an active session, both Host and Client emit a `session_
 
 ### Phạm vi Tuần 1 (720p30 LAN Vertical Slice)
 
-- **Host (`apps/host` → `fastdesk-host.exe`):** Chụp màn hình qua DXGI Desktop Duplication + downscale trên GPU D3D11 về `1280x720`, mã hóa OpenH264 720p30, truyền qua UDP và hỗ trợ nhận điều khiển chuột/bàn phím bằng Win32 `SendInput`.
-- **Client (`apps/client` → `fastdesk-client.exe`):** Giao diện Slint dark mode (`ConnectView` / `StreamView`), ghép gói UDP, giải mã OpenH264, hiển thị FPS & độ trễ RTT, gửi sự kiện chuột/cuộn/phím.
+- **Host (`apps/host` → `fastdesk-host.exe`):** Chụp màn hình qua DXGI Desktop Duplication + downscale trên GPU D3D11 về `1280x720`, mã hóa OpenH264 720p30 (bitrate tùy chọn `1500`–`8000` kbps), truyền qua LAN UDP & WebRTC (ICE/STUN/TURN) và hỗ trợ nhận điều khiển chuột/bàn phím bằng Win32 `SendInput`.
+- **Client (`apps/client` → `fastdesk-client.exe`):** Giao diện Slint dark mode thống nhất (`HomeView` → `HostView` / `ClientView` → `StreamView`) cho cả Host và Client, hỗ trợ WebRTC P2P/Relay và LAN UDP, giải mã OpenH264, hiển thị Route/FPS/Bitrate/RTT/Dropped/RAM realtime, gửi sự kiện chuột/cuộn/phím.
 - **Các crate dùng chung (`crates/`):**
   - `fastdesk-core`: `SessionFsm`, `HeartbeatTracker`, `MetricsAggregator`, `LatestQueue`, `AppConfig`, cấu hình `tracing`.
-  - `fastdesk-protocol`: `WireMessage`, `InputEvent`, tuần tự hóa `postcard`, chuẩn hóa tọa độ vùng video (letterbox/pillarbox).
+  - `fastdesk-protocol`: `WireMessage`, `InputEvent`, `InputHeartbeat`, tuần tự hóa `postcard`, chuẩn hóa tọa độ vùng video (letterbox/pillarbox).
   - `fastdesk-capture`: Trait `ScreenCapturer` + `DxgiCapturer` + D3D11 `VideoProcessorBlt` downscaler.
   - `fastdesk-codec`: Trait `VideoEncoder` / `VideoDecoder` + `OpenH264Encoder` / `OpenH264Decoder`.
-  - `fastdesk-input`: Trait `InputInjector` + `Win32InputInjector` + bảng ánh xạ VK/scancode + cơ chế nhả phím kẹt (`stuck-key guard`).
-  - `fastdesk-network`: Trait `SessionTransport` + `LanUdpTransport`, chia gói (`<= 1200B`), ghép frame (`FrameReassembler`).
+  - `fastdesk-input`: Trait `InputInjector` + `Win32InputInjector` + bảng ánh xạ VK/scancode + `MouseMoveCoalescer` (16 ms) + `MouseButtonGuard` (safety-net 200 ms) + cơ chế nhả phím kẹt (`stuck-key guard`).
+  - `fastdesk-network`: Trait `SessionTransport` + `LanUdpTransport` + `WebRtcTransport` (tách 2 kênh DataChannel: `input-unreliable` cho `MouseMove`/`MouseWheel`/`InputHeartbeat` và `input-reliable` cho `MouseButton`/`KeyEvent`/`Control`, kèm watchdog 200 ms), chia gói (`<= 1200B`), ghép frame (`FrameReassembler`).
   - `fastdesk-ui`: Ràng buộc giao diện Slint `MainWindow` & `VideoSurface`.
-- **Tests (`tests/lan_loopback_e2e.rs`):** Integration test tự động kiểm tra truyền video + input qua `127.0.0.1` UDP.
+- **Tests (`tests/lan_loopback_e2e.rs`, `tests/webrtc_loopback_e2e.rs`, `crates/fastdesk-network/tests/`):** Integration test tự động kiểm tra UDP loopback, WebRTC signaling/video/input, mô phỏng 10% packet loss và cơ chế tự nhả chuột khi trễ 300 ms.
+
+### Cập nhật mới (WebRTC, UI thống nhất & Tối ưu Input)
+
+- **UI thống nhất cho Host & Client (`HomeView` / `HostView` / `ClientView` / `StreamView`):** Một luồng dark-mode duy nhất cho cả chia sẻ màn hình (tự sinh Room ID & mã 6 số, chọn bitrate `1500`/`3000`/`5000`/`8000` kbps, bật/tắt `Cho phép điều khiển`) và kết nối tới Host, hiển thị trạng thái kết nối (`Direct P2P` / `Relay` / chi tiết lỗi) và dải thông số trực tiếp. Các CLI flags (`--webrtc`, `--room`, `--code`, `--bitrate-kbps`, `--enable-input`) vẫn được giữ nguyên.
+- **Tối ưu độ trễ Input:** Tách kênh `input-unreliable` (`unordered, max_retransmits=0`) cho `MouseMove`/`MouseWheel` với coalescing 16 ms + heartbeat 100 ms, và `input-reliable` (`ordered, reliable`) cho `MouseButton`/`KeyEvent`/`Control`.
+- **Sửa lỗi kẹt nhả chuột (`MouseButton::Up`):** Chống rớt gói reliable khi hàng đợi đầy, flush `MouseMove` cả trước và sau khi nhả chuột (reset cooldown 16 ms), và bổ sung safety-net tự nhả nút trên Host nếu quá 200 ms sau `Down` chưa nhận được `Up`.
 
 ### Yêu cầu môi trường build (Windows 10/11 x64)
 
