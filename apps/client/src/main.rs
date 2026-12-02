@@ -10,19 +10,21 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use fastdesk_codec::{DecodedFrame, OpenH264Decoder, VideoDecoder};
 use fastdesk_core::{
-    build_trusted_auth_token, current_unix_secs, init_tracing, load_or_create_persistent_identity,
-    local_device_name, parse_mac_address, pick_file_dialog, pubkey_fingerprint,
-    send_wol_magic_packet, verify_device_id_matches_pubkey, verify_probe_response_payload,
-    ClientTrustStore, DeviceIdentity, HeartbeatTracker, KeyringTrustStore, LatestQueue,
-    LocalRuntimeConfig, MetricsAggregator, SessionState, TrustedHost,
+    build_trusted_auth_token, current_unix_secs, default_receive_dir, init_tracing,
+    load_or_create_persistent_identity, local_device_name, parse_mac_address, pick_file_dialog,
+    pubkey_fingerprint, send_wol_magic_packet, verify_device_id_matches_pubkey,
+    verify_probe_response_payload, ClientTrustStore, DeviceIdentity, HeartbeatTracker,
+    KeyringTrustStore, LatestQueue, LocalRuntimeConfig, MetricsAggregator, SessionState,
+    TrustedHost,
 };
 use fastdesk_host::ui_glue::wire_host_ui;
-use fastdesk_input::slint_key_to_vk;
+use fastdesk_input::{slint_key_to_vk_with_modifiers, vk_to_scancode};
 use fastdesk_network::{
     build_room_ws_url, clamp_video_bitrate_bps, enumerate_network_interfaces,
-    log_startup_network_interfaces, probe_nat_mapping, select_ice_bind_addrs, ConnectionMode,
-    FileTransferPeer, FileTransferUiUpdate, FrameReassembler, IncomingPacket, LanUdpTransport,
-    ReassembleStatus, SessionTransport, SignalingClient, WebRtcTransport, MAX_UDP_DATAGRAM_BYTES,
+    log_startup_network_interfaces, probe_nat_mapping, select_ice_bind_addrs,
+    AsyncFileTransferPeer, ConnectionMode, FileTransferUiUpdate, FrameReassembler, IncomingPacket,
+    LanUdpTransport, ReassembleStatus, SessionTransport, SignalingClient, WebRtcTransport,
+    MAX_UDP_DATAGRAM_BYTES,
 };
 use fastdesk_protocol::{
     map_client_pos_to_video_norm, ButtonState, InputEvent, MouseButton, SignalingMessage,
@@ -89,10 +91,19 @@ fn client_button_idx(button: MouseButton) -> usize {
     }
 }
 
+#[derive(Clone, Copy)]
+struct KeyModifiers {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    meta: bool,
+}
+
 #[derive(Clone)]
 struct InputSender {
     ordered_queue: Arc<Mutex<VecDeque<ClientInputItem>>>,
     held_buttons: Arc<Mutex<[bool; 3]>>,
+    held_keys: Arc<Mutex<Vec<u16>>>,
     input_notify: Arc<tokio::sync::Notify>,
     pending_reliable: Arc<Mutex<Vec<PendingReliable>>>,
     next_seq: Arc<AtomicU32>,
@@ -103,6 +114,7 @@ impl InputSender {
         Self {
             ordered_queue: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
             held_buttons: Arc::new(Mutex::new([false; 3])),
+            held_keys: Arc::new(Mutex::new(Vec::with_capacity(16))),
             input_notify: Arc::new(tokio::sync::Notify::new()),
             pending_reliable: Arc::new(Mutex::new(Vec::with_capacity(16))),
             next_seq: Arc::new(AtomicU32::new(1)),
@@ -158,9 +170,9 @@ impl InputSender {
         self.input_notify.notify_one();
     }
 
-    fn release_held_buttons(&self) {
+    fn release_held_inputs(&self) {
         let buttons = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
-        let to_release: Vec<MouseButton> = {
+        let to_release_buttons: Vec<MouseButton> = {
             let mut held = self.held_buttons.lock();
             let mut out = Vec::new();
             for (idx, btn) in buttons.into_iter().enumerate() {
@@ -171,29 +183,88 @@ impl InputSender {
             }
             out
         };
-        if to_release.is_empty() {
+        let to_release_keys: Vec<u16> = {
+            let mut keys = self.held_keys.lock();
+            keys.drain(..).rev().collect()
+        };
+        if to_release_buttons.is_empty() && to_release_keys.is_empty() {
             return;
         }
         {
             let mut q = self.ordered_queue.lock();
-            for button in to_release {
+            for button in to_release_buttons {
                 q.push_back(ClientInputItem::MouseButton {
                     button,
                     state: ButtonState::Released,
                     pos: None,
                 });
             }
+            for vk in to_release_keys {
+                q.push_back(ClientInputItem::Key(InputEvent::KeyEvent {
+                    virtual_key: vk,
+                    scan_code: vk_to_scancode(vk),
+                    state: ButtonState::Released,
+                }));
+            }
         }
         self.input_notify.notify_one();
     }
 
-    fn send_key(&self, event: InputEvent) {
+    fn send_key_with_modifiers(&self, vk: u16, scan_code: u16, pressed: bool, mods: KeyModifiers) {
+        const VK_SHIFT_CODE: u16 = 0x10;
+        const VK_CONTROL_CODE: u16 = 0x11;
+        const VK_MENU_CODE: u16 = 0x12;
+        const VK_LWIN_CODE: u16 = 0x5B;
+
+        let mut events_to_enqueue = Vec::with_capacity(5);
+        {
+            let mut held = self.held_keys.lock();
+            if pressed {
+                let mut ensure_modifier = |flag: bool, mod_vk: u16, matcher: fn(u16) -> bool| {
+                    if flag && !matcher(vk) && !held.iter().copied().any(matcher) {
+                        held.push(mod_vk);
+                        events_to_enqueue.push(InputEvent::KeyEvent {
+                            virtual_key: mod_vk,
+                            scan_code: vk_to_scancode(mod_vk),
+                            state: ButtonState::Pressed,
+                        });
+                    }
+                };
+                ensure_modifier(mods.ctrl, VK_CONTROL_CODE, |k| {
+                    matches!(k, 0x11 | 0xA2 | 0xA3)
+                });
+                ensure_modifier(mods.shift, VK_SHIFT_CODE, |k| {
+                    matches!(k, 0x10 | 0xA0 | 0xA1)
+                });
+                ensure_modifier(mods.alt, VK_MENU_CODE, |k| matches!(k, 0x12 | 0xA4 | 0xA5));
+                ensure_modifier(mods.meta, VK_LWIN_CODE, |k| matches!(k, 0x5B | 0x5C));
+
+                if !held.contains(&vk) {
+                    held.push(vk);
+                }
+                events_to_enqueue.push(InputEvent::KeyEvent {
+                    virtual_key: vk,
+                    scan_code,
+                    state: ButtonState::Pressed,
+                });
+            } else {
+                held.retain(|&k| k != vk);
+                events_to_enqueue.push(InputEvent::KeyEvent {
+                    virtual_key: vk,
+                    scan_code,
+                    state: ButtonState::Released,
+                });
+            }
+        }
+
         {
             let mut q = self.ordered_queue.lock();
-            if q.len() >= 64 {
-                q.pop_front();
+            for ev in events_to_enqueue {
+                if q.len() >= 64 {
+                    q.pop_front();
+                }
+                q.push_back(ClientInputItem::Key(ev));
             }
-            q.push_back(ClientInputItem::Key(event));
         }
         self.input_notify.notify_one();
     }
@@ -265,6 +336,7 @@ impl InputSender {
 
 enum ClientFileCmd {
     SendFile(PathBuf),
+    RespondOffer(bool),
     Cancel,
 }
 
@@ -274,6 +346,7 @@ fn apply_file_transfer_ui(weak_window: &Weak<MainWindow>, ui: FileTransferUiUpda
         if let Some(win) = w.upgrade() {
             win.set_file_transfer_visible(ui.visible);
             win.set_file_transfer_active(ui.active);
+            win.set_file_transfer_awaiting_confirm(ui.awaiting_confirm);
             win.set_file_transfer_progress(ui.progress);
             win.set_file_transfer_label(ui.label.into());
         }
@@ -289,15 +362,37 @@ struct ClientSessionHandle {
 }
 
 impl ClientSessionHandle {
-    fn shutdown(mut self) {
-        self.input_sender.release_held_buttons();
+    fn signal_stop(&self) {
+        self.input_sender.release_held_inputs();
         self.stop.store(true, Ordering::Relaxed);
         self.input_sender.input_notify.notify_waiters();
+    }
+
+    fn shutdown(mut self) {
+        self.signal_stop();
         if let Some(h) = self.runtime_thread.take() {
             let _ = h.join();
         }
         if let Some(h) = self.decode_thread.take() {
             let _ = h.join();
+        }
+    }
+
+    fn shutdown_async(mut self) {
+        self.signal_stop();
+        let rt = self.runtime_thread.take();
+        let dec = self.decode_thread.take();
+        if rt.is_some() || dec.is_some() {
+            let _ = std::thread::Builder::new()
+                .name("fastdesk-client-shutdown".into())
+                .spawn(move || {
+                    if let Some(h) = rt {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = dec {
+                        let _ = h.join();
+                    }
+                });
         }
     }
 }
@@ -396,7 +491,8 @@ fn spawn_probe_trusted_hosts(
                         break;
                     }
                     let nonce = DeviceIdentity::generate().device_id();
-                    let ws_url = build_room_ws_url(&sig_base, &host.room_id, "client");
+                    // Use dedicated role=probe so probing never evicts live clients in the room.
+                    let ws_url = build_room_ws_url(&sig_base, &host.room_id, "probe");
                     let mut is_online = false;
 
                     if let Ok(Ok(mut sig)) = tokio::time::timeout(
@@ -538,44 +634,49 @@ fn start_client_session(
                         fps_window = Instant::now();
                     }
 
-                    if tx_to_ui.try_send(work_frame).is_ok() {
-                        let weak_ui = weak_dec.clone();
-                        let surf_ui = Arc::clone(&surf_dec);
-                        let rx_ui = rx_from_dec.clone();
-                        let tx_rec_ui = tx_recycle.clone();
-                        let fps_val = fps_dec.load(Ordering::Relaxed);
-                        let rtt_val = rtt_dec.load(Ordering::Relaxed);
+                    match tx_to_ui.try_send(work_frame) {
+                        Ok(()) => {
+                            let weak_ui = weak_dec.clone();
+                            let surf_ui = Arc::clone(&surf_dec);
+                            let rx_ui = rx_from_dec.clone();
+                            let tx_rec_ui = tx_recycle.clone();
+                            let stop_ui = Arc::clone(&stop_dec);
+                            let fps_val = fps_dec.load(Ordering::Relaxed);
+                            let rtt_val = rtt_dec.load(Ordering::Relaxed);
 
-                        let _ = slint::invoke_from_event_loop(move || {
-                            while let Ok(frame) = rx_ui.try_recv() {
-                                if let Some(win) = weak_ui.upgrade() {
-                                    let mut s = surf_ui.lock();
-                                    if let Some(img) =
-                                        s.update_rgba(frame.width, frame.height, &frame.rgba)
-                                    {
-                                        win.set_video_frame(img);
-                                        win.set_has_frame(true);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                while let Ok(frame) = rx_ui.try_recv() {
+                                    if !stop_ui.load(Ordering::Relaxed) {
+                                        if let Some(win) = weak_ui.upgrade() {
+                                            let mut s = surf_ui.lock();
+                                            if let Some(img) = s.update_rgba(
+                                                frame.width,
+                                                frame.height,
+                                                &frame.rgba,
+                                            ) {
+                                                win.set_video_frame(img);
+                                                win.set_has_frame(true);
+                                            }
+                                            win.set_fps(fps_val as i32);
+                                            win.set_latency_ms(rtt_val as i32);
+                                        }
                                     }
-                                    win.set_fps(fps_val as i32);
-                                    win.set_latency_ms(rtt_val as i32);
+                                    let _ = tx_rec_ui.try_send(frame);
                                 }
-                                let _ = tx_rec_ui.try_send(frame);
-                            }
-                        });
+                            });
 
-                        work_frame = rx_recycle.try_recv().unwrap_or_else(|_| DecodedFrame {
-                            width: 1280,
-                            height: 720,
-                            timestamp_us: 0,
-                            rgba: vec![0u8; 1280 * 720 * 4],
-                        });
-                    } else {
-                        work_frame = rx_recycle.try_recv().unwrap_or_else(|_| DecodedFrame {
-                            width: 1280,
-                            height: 720,
-                            timestamp_us: 0,
-                            rgba: vec![0u8; 1280 * 720 * 4],
-                        });
+                            work_frame = rx_recycle.try_recv().unwrap_or_else(|_| DecodedFrame {
+                                width: 1280,
+                                height: 720,
+                                timestamp_us: 0,
+                                rgba: vec![0u8; 1280 * 720 * 4],
+                            });
+                        }
+                        Err(crossbeam_channel::TrySendError::Full(returned_frame))
+                        | Err(crossbeam_channel::TrySendError::Disconnected(returned_frame)) => {
+                            // Reuse buffer directly instead of reallocating ~3.68 MB when UI channel is full.
+                            work_frame = returned_frame;
+                        }
                     }
                 }
                 next_pkt = queue_dec.pop();
@@ -755,37 +856,70 @@ async fn run_lan_udp_client_loop(
     let mut heartbeat = HeartbeatTracker::new(Duration::from_millis(3500));
     let mut metrics = MetricsAggregator::new();
     let mut last_keyframe_req = Instant::now() - Duration::from_secs(2);
-    let mut file_peer = FileTransferPeer::default();
+    let file_peer = AsyncFileTransferPeer::new_lan(default_receive_dir());
+    let (file_out_tx, mut file_out_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(Vec<WireMessage>, Option<FileTransferUiUpdate>)>();
 
     while !stop_net.load(Ordering::Relaxed) {
         tokio::select! {
             maybe_cmd = file_rx.recv() => {
                 if let Some(cmd) = maybe_cmd {
                     match cmd {
-                        ClientFileCmd::SendFile(path) => match file_peer.start_send(&path) {
-                            Ok((msgs, ui)) => {
-                                apply_file_transfer_ui(&weak_window, ui);
-                                for m in msgs {
-                                    let _ = transport.send_control(&m).await;
+                        ClientFileCmd::SendFile(path) => {
+                            apply_file_transfer_ui(&weak_window, FileTransferUiUpdate {
+                                visible: true,
+                                active: true,
+                                awaiting_confirm: false,
+                                progress: 0.0,
+                                label: "Đang chuẩn bị file (tính SHA-256)...".into(),
+                            });
+                            let peer_clone = file_peer.clone();
+                            let tx_out = file_out_tx.clone();
+                            tokio::spawn(async move {
+                                match peer_clone.start_send(path).await {
+                                    Ok((msgs, ui)) => {
+                                        let _ = tx_out.send((msgs, Some(ui)));
+                                    }
+                                    Err(err) => {
+                                        let _ = tx_out.send((
+                                            Vec::new(),
+                                            Some(FileTransferUiUpdate {
+                                                visible: true,
+                                                active: false,
+                                                awaiting_confirm: false,
+                                                progress: 0.0,
+                                                label: format!("Không thể gửi file: {err}"),
+                                            }),
+                                        ));
+                                    }
                                 }
-                            }
-                            Err(err) => {
-                                apply_file_transfer_ui(&weak_window, FileTransferUiUpdate {
-                                    visible: true,
-                                    active: false,
-                                    progress: 0.0,
-                                    label: format!("Không thể gửi file: {err}"),
-                                });
-                            }
-                        },
+                            });
+                        }
+                        ClientFileCmd::RespondOffer(accepted) => {
+                            let peer_clone = file_peer.clone();
+                            let tx_out = file_out_tx.clone();
+                            tokio::spawn(async move {
+                                let (msgs, ui) = peer_clone.respond_pending_offer(accepted).await;
+                                let _ = tx_out.send((msgs, Some(ui)));
+                            });
+                        }
                         ClientFileCmd::Cancel => {
-                            let (msgs, ui) = file_peer.cancel_active();
-                            apply_file_transfer_ui(&weak_window, ui);
-                            for m in msgs {
-                                let _ = transport.send_control(&m).await;
-                            }
+                            let peer_clone = file_peer.clone();
+                            let tx_out = file_out_tx.clone();
+                            tokio::spawn(async move {
+                                let (msgs, ui) = peer_clone.cancel_active().await;
+                                let _ = tx_out.send((msgs, Some(ui)));
+                            });
                         }
                     }
+                }
+            }
+            Some((msgs, ui_opt)) = file_out_rx.recv() => {
+                if let Some(ui) = ui_opt {
+                    apply_file_transfer_ui(&weak_window, ui);
+                }
+                for m in msgs {
+                    let _ = transport.send_control(&m).await;
                 }
             }
             _ = metrics_interval.tick() => {
@@ -958,14 +1092,13 @@ async fn run_lan_udp_client_loop(
                         break;
                     }
                     IncomingPacket::Control(other) => {
-                        if let Some((replies, ui_opt)) = file_peer.handle_message(&other) {
-                            if let Some(ui) = ui_opt {
-                                apply_file_transfer_ui(&weak_window, ui);
+                        let peer_clone = file_peer.clone();
+                        let tx_out = file_out_tx.clone();
+                        tokio::spawn(async move {
+                            if let Some((replies, ui_opt)) = peer_clone.handle_message(other).await {
+                                let _ = tx_out.send((replies, ui_opt));
                             }
-                            for r in replies {
-                                let _ = transport.send_control(&r).await;
-                            }
-                        }
+                        });
                     }
                 }
             }
@@ -1254,7 +1387,9 @@ async fn run_webrtc_client_loop(
     let mut metrics = MetricsAggregator::new();
     let mut prev_transport_drops = 0u64;
     let mut pending_bitrate_kbps = requested_bitrate_kbps;
-    let mut file_peer = FileTransferPeer::default();
+    let file_peer = AsyncFileTransferPeer::new(default_receive_dir());
+    let (file_out_tx, mut file_out_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(Vec<WireMessage>, Option<FileTransferUiUpdate>)>();
     if let Some(kbps) = pending_bitrate_kbps {
         if transport.input_channels_ready()
             && transport
@@ -1284,37 +1419,69 @@ async fn run_webrtc_client_loop(
             maybe_cmd = file_rx.recv() => {
                 if let Some(cmd) = maybe_cmd {
                     match cmd {
-                        ClientFileCmd::SendFile(path) => match file_peer.start_send(&path) {
-                            Ok((msgs, ui)) => {
-                                apply_file_transfer_ui(&weak_window, ui);
-                                for m in msgs {
-                                    if let Err(err) = transport.send_control(&m).await {
-                                        apply_file_transfer_ui(&weak_window, FileTransferUiUpdate {
-                                            visible: true,
-                                            active: false,
-                                            progress: 0.0,
-                                            label: format!("Lỗi gửi file: {err}"),
-                                        });
-                                        break;
+                        ClientFileCmd::SendFile(path) => {
+                            apply_file_transfer_ui(&weak_window, FileTransferUiUpdate {
+                                visible: true,
+                                active: true,
+                                awaiting_confirm: false,
+                                progress: 0.0,
+                                label: "Đang chuẩn bị file (tính SHA-256)...".into(),
+                            });
+                            let peer_clone = file_peer.clone();
+                            let tx_out = file_out_tx.clone();
+                            tokio::spawn(async move {
+                                match peer_clone.start_send(path).await {
+                                    Ok((msgs, ui)) => {
+                                        let _ = tx_out.send((msgs, Some(ui)));
+                                    }
+                                    Err(err) => {
+                                        let _ = tx_out.send((
+                                            Vec::new(),
+                                            Some(FileTransferUiUpdate {
+                                                visible: true,
+                                                active: false,
+                                                awaiting_confirm: false,
+                                                progress: 0.0,
+                                                label: format!("Không thể gửi file: {err}"),
+                                            }),
+                                        ));
                                     }
                                 }
-                            }
-                            Err(err) => {
-                                apply_file_transfer_ui(&weak_window, FileTransferUiUpdate {
-                                    visible: true,
-                                    active: false,
-                                    progress: 0.0,
-                                    label: format!("Không thể gửi file: {err}"),
-                                });
-                            }
-                        },
-                        ClientFileCmd::Cancel => {
-                            let (msgs, ui) = file_peer.cancel_active();
-                            apply_file_transfer_ui(&weak_window, ui);
-                            for m in msgs {
-                                let _ = transport.send_control(&m).await;
-                            }
+                            });
                         }
+                        ClientFileCmd::RespondOffer(accepted) => {
+                            let peer_clone = file_peer.clone();
+                            let tx_out = file_out_tx.clone();
+                            tokio::spawn(async move {
+                                let (msgs, ui) = peer_clone.respond_pending_offer(accepted).await;
+                                let _ = tx_out.send((msgs, Some(ui)));
+                            });
+                        }
+                        ClientFileCmd::Cancel => {
+                            let peer_clone = file_peer.clone();
+                            let tx_out = file_out_tx.clone();
+                            tokio::spawn(async move {
+                                let (msgs, ui) = peer_clone.cancel_active().await;
+                                let _ = tx_out.send((msgs, Some(ui)));
+                            });
+                        }
+                    }
+                }
+            }
+            Some((msgs, ui_opt)) = file_out_rx.recv() => {
+                if let Some(ui) = ui_opt {
+                    apply_file_transfer_ui(&weak_window, ui);
+                }
+                for m in msgs {
+                    if let Err(err) = transport.send_control(&m).await {
+                        apply_file_transfer_ui(&weak_window, FileTransferUiUpdate {
+                            visible: true,
+                            active: false,
+                            awaiting_confirm: false,
+                            progress: 0.0,
+                            label: format!("Lỗi gửi file: {err}"),
+                        });
+                        break;
                     }
                 }
             }
@@ -1516,24 +1683,20 @@ async fn run_webrtc_client_loop(
                         break;
                     }
                     other => {
-                        if let Some((replies, ui_opt)) = file_peer.handle_message(&other) {
-                            if let Some(ui) = ui_opt {
-                                apply_file_transfer_ui(&weak_window, ui);
+                        let peer_clone = file_peer.clone();
+                        let tx_out = file_out_tx.clone();
+                        tokio::spawn(async move {
+                            if let Some((replies, ui_opt)) = peer_clone.handle_message(other).await {
+                                let _ = tx_out.send((replies, ui_opt));
                             }
-                            for r in replies {
-                                if let Err(err) = transport.send_control(&r).await {
-                                    tracing::warn!(session_id, event = "client_file_send_error", error = %err, "Failed sending file message");
-                                    break;
-                                }
-                            }
-                        }
+                        });
                     }
                 }
             }
         }
     }
 
-    inp_net.release_held_buttons();
+    inp_net.release_held_inputs();
     for item in inp_net.drain_ordered() {
         if let ClientInputItem::MouseButton {
             button,
@@ -1799,7 +1962,7 @@ fn main() -> Result<()> {
                     *requested_bitrate_kbps = cli_bitrate_kbps;
                 }
                 if let Some(old) = sess_lan.lock().take() {
-                    old.shutdown();
+                    old.shutdown_async();
                 }
                 apply_session_state(&win, &SessionState::Connecting);
                 let handle = start_client_session(
@@ -1835,7 +1998,7 @@ fn main() -> Result<()> {
             return;
         };
         if let Some(old) = sess_trusted.lock().take() {
-            old.shutdown();
+            old.shutdown_async();
         }
         win.set_room_id(th.room_id.clone().into());
         win.set_pairing_code("".into());
@@ -1884,7 +2047,7 @@ fn main() -> Result<()> {
             return;
         }
         if let Some(old) = sess_webrtc.lock().take() {
-            old.shutdown();
+            old.shutdown_async();
         }
         apply_session_state(&win, &SessionState::Connecting);
         let handle = start_client_session(
@@ -1913,7 +2076,7 @@ fn main() -> Result<()> {
             ctl_flag_toggle.store(next, Ordering::Release);
             if !next {
                 if let Some(sess) = sess_toggle_ctl.lock().as_ref() {
-                    sess.input_sender.release_held_buttons();
+                    sess.input_sender.release_held_inputs();
                 }
             }
             win.set_remote_control_enabled(next);
@@ -1930,6 +2093,13 @@ fn main() -> Result<()> {
                 }
             }
         });
+    });
+
+    let sess_resp_file = Arc::clone(&active_session);
+    window.on_respond_file_offer_requested(move |accepted| {
+        if let Some(sess) = sess_resp_file.lock().as_ref() {
+            let _ = sess.file_tx.send(ClientFileCmd::RespondOffer(accepted));
+        }
     });
 
     let weak_cancel_file = window.as_weak();
@@ -1980,7 +2150,7 @@ fn main() -> Result<()> {
     let sig_disc = cli_signaling_url;
     window.on_disconnect_requested(move || {
         if let Some(old) = sess_disconnect.lock().take() {
-            old.shutdown();
+            old.shutdown_async();
         }
         if let Some(win) = weak_disconnect.upgrade() {
             apply_session_state(&win, &SessionState::Disconnected);
@@ -1995,8 +2165,12 @@ fn main() -> Result<()> {
     });
 
     let sess_move = Arc::clone(&active_session);
+    let surf_move = Arc::clone(&surface);
     window.on_pointer_moved(move |x, y, w, h| {
-        if let Some((xn, yn)) = map_client_pos_to_video_norm(x, y, w, h, 1280.0, 720.0) {
+        let (vw, vh) = surf_move.lock().dimensions();
+        let vw = if vw == 0 { 1280.0 } else { vw as f32 };
+        let vh = if vh == 0 { 720.0 } else { vh as f32 };
+        if let Some((xn, yn)) = map_client_pos_to_video_norm(x, y, w, h, vw, vh) {
             if let Some(sess) = sess_move.lock().as_ref() {
                 sess.input_sender.send_mouse_move(xn, yn);
             }
@@ -2004,6 +2178,7 @@ fn main() -> Result<()> {
     });
 
     let sess_btn = Arc::clone(&active_session);
+    let surf_btn = Arc::clone(&surface);
     window.on_pointer_button(move |btn, pressed, x, y, w, h| {
         let button = match btn {
             0 => MouseButton::Left,
@@ -2016,8 +2191,11 @@ fn main() -> Result<()> {
         } else {
             ButtonState::Released
         };
+        let (vw, vh) = surf_btn.lock().dimensions();
+        let vw = if vw == 0 { 1280.0 } else { vw as f32 };
+        let vh = if vh == 0 { 720.0 } else { vh as f32 };
         if let Some(sess) = sess_btn.lock().as_ref() {
-            let pos = map_client_pos_to_video_norm(x, y, w, h, 1280.0, 720.0);
+            let pos = map_client_pos_to_video_norm(x, y, w, h, vw, vh);
             sess.input_sender.send_mouse_button(button, state, pos);
         }
     });
@@ -2025,7 +2203,14 @@ fn main() -> Result<()> {
     let sess_cancel = Arc::clone(&active_session);
     window.on_pointer_cancel(move || {
         if let Some(sess) = sess_cancel.lock().as_ref() {
-            sess.input_sender.release_held_buttons();
+            sess.input_sender.release_held_inputs();
+        }
+    });
+
+    let sess_focus_lost = Arc::clone(&active_session);
+    window.on_focus_released(move || {
+        if let Some(sess) = sess_focus_lost.lock().as_ref() {
+            sess.input_sender.release_held_inputs();
         }
     });
 
@@ -2039,19 +2224,20 @@ fn main() -> Result<()> {
     });
 
     let sess_key = Arc::clone(&active_session);
-    window.on_key_input(move |text, pressed| {
-        if let Some((vk, sc)) = slint_key_to_vk(text.as_str()) {
-            let state = if pressed {
-                ButtonState::Pressed
-            } else {
-                ButtonState::Released
-            };
+    window.on_key_input(move |text, pressed, ctrl, shift, alt, meta| {
+        if let Some((vk, sc)) = slint_key_to_vk_with_modifiers(text.as_str(), ctrl, shift) {
             if let Some(sess) = sess_key.lock().as_ref() {
-                sess.input_sender.send_key(InputEvent::KeyEvent {
-                    virtual_key: vk,
-                    scan_code: sc,
-                    state,
-                });
+                sess.input_sender.send_key_with_modifiers(
+                    vk,
+                    sc,
+                    pressed,
+                    KeyModifiers {
+                        ctrl,
+                        shift,
+                        alt,
+                        meta,
+                    },
+                );
             }
         }
     });

@@ -9,6 +9,7 @@ ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 keyring = { workspace = true }
 rand = { workspace = true }
+ring = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }

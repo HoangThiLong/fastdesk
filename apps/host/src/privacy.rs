@@ -73,19 +73,21 @@ fn spawn_curtain_window(
     use std::sync::mpsc;
     use windows::core::w;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HBRUSH};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, EndPaint, FillRect, GetStockObject, BLACK_BRUSH, HBRUSH, HDC, PAINTSTRUCT,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+        GetMessageW, GetSystemMetrics, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
         SetWindowDisplayAffinity, TranslateMessage, CS_HREDRAW, CS_VREDRAW, LWA_ALPHA, MSG,
         SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP, WS_VISIBLE,
+        SM_YVIRTUALSCREEN, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
+        WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
 
     const HOTKEY_DISABLE_PRIVACY: i32 = 1;
@@ -99,6 +101,25 @@ fn spawn_curtain_window(
         match msg {
             WM_HOTKEY if wparam.0 == HOTKEY_DISABLE_PRIVACY as usize => {
                 let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => {
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() {
+                    let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                    let _ = FillRect(HDC(wparam.0 as *mut _), &rc, brush);
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_invalid() {
+                    let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                    let _ = FillRect(hdc, &ps.rcPaint, brush);
+                }
+                let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -122,13 +143,14 @@ fn spawn_curtain_window(
         .spawn(move || unsafe {
             let hinstance = GetModuleHandleW(None).unwrap_or_default();
             let class_name = w!("FastDeskPrivacyCurtain");
-            let black_brush = CreateSolidBrush(COLORREF(0x0000_0000));
+            // Stock BLACK_BRUSH is owned by Windows and stays valid across RegisterClassW reuse.
+            let stock_black_brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
 
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinstance.into(),
-                hbrBackground: HBRUSH(black_brush.0),
+                hbrBackground: stock_black_brush,
                 lpszClassName: class_name,
                 ..Default::default()
             };
@@ -168,7 +190,6 @@ fn spawn_curtain_window(
             ) {
                 Ok(h) => h,
                 Err(err) => {
-                    let _ = DeleteObject(black_brush.into());
                     let _ = ready_tx.send(Err(format!("CreateWindowExW failed: {err}")));
                     return;
                 }
@@ -176,7 +197,6 @@ fn spawn_curtain_window(
 
             if let Err(err) = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) {
                 let _ = DestroyWindow(hwnd);
-                let _ = DeleteObject(black_brush.into());
                 let _ = ready_tx.send(Err(format!("SetLayeredWindowAttributes failed: {err}")));
                 return;
             }
@@ -184,7 +204,6 @@ fn spawn_curtain_window(
             // Exclude from DXGI / BitBlt screen capture (Windows 10 2004+).
             if let Err(err) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
                 let _ = DestroyWindow(hwnd);
-                let _ = DeleteObject(black_brush.into());
                 let _ = ready_tx.send(Err(format!(
                     "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) unsupported: {err}"
                 )));
@@ -213,7 +232,6 @@ fn spawn_curtain_window(
             }
 
             let was_active = active_thread.swap(false, Ordering::AcqRel);
-            let _ = DeleteObject(black_brush.into());
             if closed_by_hotkey || was_active {
                 // Notify Host UI only if closed externally (e.g. Ctrl+Alt+P hotkey).
                 if closed_by_hotkey {

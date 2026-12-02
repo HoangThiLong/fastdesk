@@ -5,6 +5,7 @@ const PAIRING_TTL_MS = 120_000;
 const MAX_PAIRING_ATTEMPTS = 5;
 const MAX_MESSAGE_BYTES = 16 * 1024;
 const MAX_SOCKETS_PER_ROOM = 2;
+const MAX_PROBE_SOCKETS = 8;
 // Keep lock state for 5 minutes after lock/expiry before alarm wipes storage.
 const LOCK_CLEANUP_DELAY_MS = 5 * 60_000;
 
@@ -39,7 +40,7 @@ export class SignalingRoom extends DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const role = url.searchParams.get("role");
-    if (role !== "host" && role !== "client") {
+    if (role !== "host" && role !== "client" && role !== "probe") {
       return new Response("Invalid role", { status: 400 });
     }
 
@@ -47,7 +48,18 @@ export class SignalingRoom extends DurableObject {
       return new Response("Room locked", { status: 403 });
     }
 
-    // Close any previous socket with the same role so at most 1 host + 1 client exist.
+    if (role === "probe") {
+      if (this.ctx.getWebSockets("probe").length >= MAX_PROBE_SOCKETS) {
+        return new Response("Too many probes", { status: 429 });
+      }
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      // Accept probe socket without touching or kicking active host/client sockets.
+      this.ctx.acceptWebSocket(server, ["probe"]);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    // Close any previous socket with the same session role so at most 1 host + 1 client exist.
     for (const existing of this.ctx.getWebSockets(role)) {
       try {
         existing.close(1000, "Replaced by newer connection");
@@ -118,10 +130,34 @@ export class SignalingRoom extends DurableObject {
       return;
     }
 
+    if (senderRole === "probe") {
+      // Probe sockets may ONLY forward fastdesk-probe requests to Host.
+      if (
+        parsed.type === "IceCandidate" &&
+        typeof parsed.candidate === "string" &&
+        parsed.candidate.startsWith("fastdesk-probe:")
+      ) {
+        this.forwardToRole("host", message);
+      }
+      return;
+    }
+
     if (parsed.type === "PairRequest" && senderRole === "client") {
+      const hasAuthToken =
+        typeof parsed.auth_token === "string" && parsed.auth_token.trim().length > 0;
       const now = Date.now();
-      if (this.pairingCreatedAt !== null && now - this.pairingCreatedAt > PAIRING_TTL_MS) {
-        await this.lockAndClose("Pairing code expired (TTL 120s)");
+      if (
+        !hasAuthToken &&
+        this.pairingCreatedAt !== null &&
+        now - this.pairingCreatedAt > PAIRING_TTL_MS
+      ) {
+        this.sendJson(ws, {
+          type: "PairResult",
+          accepted: false,
+          reason: "Pairing code expired (TTL 120s)",
+          issued_token: "",
+          host_pubkey_hex: "",
+        });
         return;
       }
     }
@@ -148,6 +184,15 @@ export class SignalingRoom extends DurableObject {
       this.locked = false;
       await this.persistState();
       return;
+    }
+
+    if (
+      senderRole === "host" &&
+      parsed.type === "IceCandidate" &&
+      typeof parsed.candidate === "string" &&
+      parsed.candidate.startsWith("fastdesk-pong:")
+    ) {
+      this.forwardToRole("probe", message);
     }
 
     this.forwardToRole(targetRole, message);

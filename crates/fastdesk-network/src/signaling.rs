@@ -66,6 +66,7 @@ impl Drop for LocalSignalingServer {
 struct RoomPeers {
     host_tx: Option<mpsc::UnboundedSender<String>>,
     client_tx: Option<mpsc::UnboundedSender<String>>,
+    probe_txs: Vec<mpsc::UnboundedSender<String>>,
 }
 
 fn parse_room_role(query: Option<&str>) -> (String, String) {
@@ -76,7 +77,9 @@ fn parse_room_role(query: Option<&str>) -> (String, String) {
             if let Some((k, v)) = pair.split_once('=') {
                 if k == "room" && !v.trim().is_empty() {
                     room = v.trim().to_string();
-                } else if k == "role" && (v.trim() == "host" || v.trim() == "client") {
+                } else if k == "role"
+                    && (v.trim() == "host" || v.trim() == "client" || v.trim() == "probe")
+                {
                     role = v.trim().to_string();
                 }
             }
@@ -113,6 +116,8 @@ async fn handle_local_ws_conn(
         let entry = guard.entry(parsed_room.clone()).or_default();
         if parsed_role == "host" {
             entry.host_tx = Some(tx);
+        } else if parsed_role == "probe" {
+            entry.probe_txs.push(tx);
         } else {
             entry.client_tx = Some(tx);
         }
@@ -129,18 +134,21 @@ async fn handle_local_ws_conn(
     while let Some(msg_res) = source.next().await {
         match msg_res {
             Ok(Message::Text(text)) => {
-                let target_tx = {
-                    let guard = rooms.lock().await;
-                    guard.get(&parsed_room).and_then(|room| {
-                        if parsed_role == "host" {
-                            room.client_tx.clone()
-                        } else {
-                            room.host_tx.clone()
+                let text_str = text.to_string();
+                let guard = rooms.lock().await;
+                if let Some(room) = guard.get(&parsed_room) {
+                    if parsed_role == "host" {
+                        if text_str.contains("fastdesk-pong:") {
+                            for p_tx in &room.probe_txs {
+                                let _ = p_tx.send(text_str.clone());
+                            }
                         }
-                    })
-                };
-                if let Some(peer_tx) = target_tx {
-                    let _ = peer_tx.send(text.to_string());
+                        if let Some(c_tx) = &room.client_tx {
+                            let _ = c_tx.send(text_str);
+                        }
+                    } else if let Some(h_tx) = &room.host_tx {
+                        let _ = h_tx.send(text_str);
+                    }
                 }
             }
             Ok(Message::Close(_)) => break,
@@ -246,5 +254,72 @@ impl SignalingClient {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn probe_role_does_not_disconnect_active_client() {
+        let srv = LocalSignalingServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind");
+        let base = srv.ws_base_url();
+
+        let mut host = SignalingClient::connect(&build_room_ws_url(&base, "room-1", "host"))
+            .await
+            .expect("host connect");
+        let mut client = SignalingClient::connect(&build_room_ws_url(&base, "room-1", "client"))
+            .await
+            .expect("client connect");
+        let mut probe = SignalingClient::connect(&build_room_ws_url(&base, "room-1", "probe"))
+            .await
+            .expect("probe connect");
+
+        probe
+            .send(&SignalingMessage::IceCandidate {
+                candidate: "fastdesk-probe:abc".into(),
+                sdp_mid: None,
+                sdp_mline_index: None,
+            })
+            .await
+            .expect("probe send");
+
+        let recv_probe = host.recv().await.expect("host recv").expect("msg");
+        assert!(matches!(
+            recv_probe,
+            SignalingMessage::IceCandidate { ref candidate, .. } if candidate == "fastdesk-probe:abc"
+        ));
+
+        host.send(&SignalingMessage::IceCandidate {
+            candidate: "fastdesk-pong:abc:sig:Host".into(),
+            sdp_mid: None,
+            sdp_mline_index: None,
+        })
+        .await
+        .expect("host pong");
+
+        let recv_pong = probe.recv().await.expect("probe recv").expect("msg");
+        assert!(matches!(
+            recv_pong,
+            SignalingMessage::IceCandidate { ref candidate, .. } if candidate.starts_with("fastdesk-pong:")
+        ));
+
+        // Active client remains connected after probe completes!
+        client
+            .send(&SignalingMessage::IceCandidate {
+                candidate: "cand-after-probe".into(),
+                sdp_mid: Some("0".into()),
+                sdp_mline_index: Some(0),
+            })
+            .await
+            .expect("client still alive");
+        let recv_cand = host.recv().await.expect("host recv cand").expect("msg");
+        assert!(matches!(
+            recv_cand,
+            SignalingMessage::IceCandidate { ref candidate, .. } if candidate == "cand-after-probe"
+        ));
     }
 }

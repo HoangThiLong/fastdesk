@@ -356,23 +356,61 @@ pub fn parse_ipconfig_interfaces(
     results
 }
 
-/// Enumerates local network interfaces (name, IP, default-route flag) for startup info logs.
+/// Converts locale-independent `Win32AdapterInfo` records into `NetworkInterfaceInfo` entries.
+pub fn adapters_to_network_interfaces(
+    adapters: &[fastdesk_core::wol::Win32AdapterInfo],
+    default_route_ips: &[IpAddr],
+) -> Vec<NetworkInterfaceInfo> {
+    let mut results = Vec::new();
+    for adapter in adapters {
+        let name = if adapter.is_virtual_hint
+            && !VIRTUAL_ADAPTER_KEYWORDS
+                .iter()
+                .any(|kw| adapter.friendly_name.to_ascii_lowercase().contains(kw))
+            && !adapter.description.is_empty()
+        {
+            format!("{} ({})", adapter.friendly_name, adapter.description)
+        } else if !adapter.friendly_name.is_empty() {
+            adapter.friendly_name.clone()
+        } else {
+            adapter.description.clone()
+        };
+        if name.is_empty() {
+            continue;
+        }
+        if adapter.ips.is_empty() {
+            if !adapter.is_up {
+                results.push(NetworkInterfaceInfo {
+                    name,
+                    ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    has_default_route: false,
+                    is_up: false,
+                });
+            }
+            continue;
+        }
+        for &ip in &adapter.ips {
+            let has_default = adapter.has_gateway || default_route_ips.contains(&ip);
+            results.push(NetworkInterfaceInfo {
+                name: name.clone(),
+                ip,
+                has_default_route: has_default,
+                is_up: adapter.is_up,
+            });
+        }
+    }
+    results
+}
+
+/// Enumerates local network interfaces (name, IP, default-route flag) via Win32
+/// `GetAdaptersAddresses` (locale-independent) for startup diagnostics and ICE binding.
 pub fn enumerate_network_interfaces() -> Vec<NetworkInterfaceInfo> {
     let default_ips = detect_default_route_ips();
     #[cfg(windows)]
     {
-        if let Ok(out) = std::process::Command::new("ipconfig").output() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut ifaces = parse_ipconfig_interfaces(&text, &default_ips);
-            if !ifaces.is_empty() {
-                return ifaces;
-            }
-            ifaces.extend(default_ips.iter().copied().map(|ip| NetworkInterfaceInfo {
-                name: "default".to_string(),
-                ip,
-                has_default_route: true,
-                is_up: true,
-            }));
+        let adapters = fastdesk_core::wol::enumerate_win32_adapters();
+        let ifaces = adapters_to_network_interfaces(&adapters, &default_ips);
+        if !ifaces.is_empty() {
             return ifaces;
         }
     }
@@ -697,5 +735,32 @@ mod tests {
             parsed,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 54, 12, 34)), 54321)
         );
+    }
+
+    #[test]
+    fn converts_win32_adapters_and_filters_virtual_descriptions() {
+        let adapters = vec![
+            fastdesk_core::wol::Win32AdapterInfo {
+                friendly_name: "Wi-Fi".into(),
+                description: "Intel(R) Wi-Fi".into(),
+                mac: Some("A4:5E:60:C1:D2:E3".into()),
+                ips: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))],
+                has_gateway: true,
+                is_up: true,
+                is_virtual_hint: false,
+            },
+            fastdesk_core::wol::Win32AdapterInfo {
+                friendly_name: "Ethernet 5".into(),
+                description: "Hyper-V Virtual Ethernet Adapter".into(),
+                mac: Some("00:15:5D:AA:BB:CC".into()),
+                ips: vec![IpAddr::V4(Ipv4Addr::new(172, 25, 0, 1))],
+                has_gateway: false,
+                is_up: true,
+                is_virtual_hint: true,
+            },
+        ];
+        let ifaces = adapters_to_network_interfaces(&adapters, &[]);
+        let binds = select_ice_bind_addrs(&ifaces, false);
+        assert_eq!(binds, vec!["192.168.1.10:0".to_string()]);
     }
 }

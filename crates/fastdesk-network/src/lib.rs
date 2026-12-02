@@ -10,7 +10,9 @@ pub mod webrtc_video;
 use fastdesk_protocol::WireMessage;
 use thiserror::Error;
 
-pub use file_transfer::{FileTransferPeer, FileTransferUiUpdate};
+pub use file_transfer::{
+    AsyncFileTransferPeer, FileTransferPeer, FileTransferUiUpdate, PendingFileOffer,
+};
 pub use ice_info::{
     classify_candidate_pair, enumerate_network_interfaces, format_diagnostic_ip,
     log_startup_network_interfaces, lookup_interface_for_ip, probe_nat_mapping,

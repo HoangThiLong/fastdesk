@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
-use rand::RngExt;
+use rand::{Rng, RngExt};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -11,8 +13,12 @@ use crate::CoreError;
 
 const KEYRING_SERVICE: &str = "fastdesk";
 const KEYRING_IDENTITY_USER: &str = "device-identity-seed";
+const KEYRING_MASTER_KEY_USER: &str = "trust-store-master-key-hex";
 const KEYRING_TRUSTED_USER: &str = "trusted-devices-toml";
 const KEYRING_TRUSTED_HOSTS_USER: &str = "trusted-hosts-toml";
+const ENCRYPTED_FILE_MAGIC: &[u8; 4] = b"FDT1";
+const TRUSTED_DEVICES_AAD: &[u8] = b"fastdesk-trusted-devices-v1";
+const TRUSTED_HOSTS_AAD: &[u8] = b"fastdesk-trusted-hosts-v1";
 
 #[derive(Serialize, Deserialize)]
 struct TrustedDeviceList {
@@ -280,8 +286,13 @@ impl ClientTrustStore for InMemoryTrustStore {
 }
 
 /// Windows Credential Manager-backed trust store via `keyring`.
+///
+/// Stores the 256-bit AES-GCM master key (64 hex chars, well within Windows Credential Manager's
+/// 2560-byte blob limit) in `keyring` and persists arbitrarily large device/host lists in
+/// authenticated encrypted files (`FDT1` + nonce + AES-256-GCM ciphertext).
 pub struct KeyringTrustStore {
     service: String,
+    store_dir: PathBuf,
 }
 
 impl Default for KeyringTrustStore {
@@ -290,25 +301,211 @@ impl Default for KeyringTrustStore {
     }
 }
 
+fn default_trust_store_dir() -> PathBuf {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(base).join("FastDesk").join("trust");
+    }
+    std::env::temp_dir().join("FastDesk").join("trust")
+}
+
+fn sanitize_store_prefix(service: &str) -> String {
+    let out: String = service
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        "fastdesk".to_string()
+    } else {
+        out
+    }
+}
+
+fn seal_trust_toml(
+    key_bytes: &[u8; 32],
+    aad: &[u8],
+    toml_text: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| CoreError::Config("invalid trust store master key".into()))?;
+    let aead_key = LessSafeKey::new(unbound);
+
+    let mut nonce_bytes = [0u8; 12];
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+
+    let mut in_out = Zeroizing::new(toml_text.as_bytes().to_vec());
+    aead_key
+        .seal_in_place_append_tag(nonce, Aad::from(aad), &mut *in_out)
+        .map_err(|_| CoreError::Config("trust store encryption failed".into()))?;
+
+    let mut blob =
+        Vec::with_capacity(ENCRYPTED_FILE_MAGIC.len() + nonce_bytes.len() + in_out.len());
+    blob.extend_from_slice(ENCRYPTED_FILE_MAGIC);
+    blob.extend_from_slice(&nonce_bytes);
+    blob.extend_from_slice(&in_out);
+    Ok(blob)
+}
+
+fn open_trust_toml(
+    key_bytes: &[u8; 32],
+    aad: &[u8],
+    blob: &[u8],
+) -> Result<Zeroizing<String>, CoreError> {
+    let header_len = ENCRYPTED_FILE_MAGIC.len() + 12;
+    if blob.len() < header_len || &blob[..ENCRYPTED_FILE_MAGIC.len()] != ENCRYPTED_FILE_MAGIC {
+        return Err(CoreError::Config(
+            "invalid encrypted trust store header".into(),
+        ));
+    }
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&blob[ENCRYPTED_FILE_MAGIC.len()..header_len]);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| CoreError::Config("invalid trust store master key".into()))?;
+    let aead_key = LessSafeKey::new(unbound);
+
+    let mut ciphertext = Zeroizing::new(blob[header_len..].to_vec());
+    let plain = aead_key
+        .open_in_place(nonce, Aad::from(aad), &mut ciphertext)
+        .map_err(|_| CoreError::Config("trust store decryption/auth failed".into()))?;
+    let text = std::str::from_utf8(plain)
+        .map_err(|e| CoreError::Config(format!("invalid trust store utf8: {e}")))?
+        .to_string();
+    Ok(Zeroizing::new(text))
+}
+
+fn write_encrypted_file_atomic(
+    path: &Path,
+    key_bytes: &[u8; 32],
+    aad: &[u8],
+    toml_text: &str,
+) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| CoreError::Config(format!("create trust dir failed: {e}")))?;
+    }
+    let blob = seal_trust_toml(key_bytes, aad, toml_text)?;
+    let tmp_path = path.with_extension("enc.tmp");
+    std::fs::write(&tmp_path, &blob)
+        .map_err(|e| CoreError::Config(format!("write temp trust file failed: {e}")))?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CoreError::Config(format!(
+            "replace trust file failed: {err}"
+        )));
+    }
+    Ok(())
+}
+
+fn read_encrypted_file(
+    path: &Path,
+    key_bytes: &[u8; 32],
+    aad: &[u8],
+) -> Result<Option<Zeroizing<String>>, CoreError> {
+    match std::fs::read(path) {
+        Ok(blob) => Ok(Some(open_trust_toml(key_bytes, aad, &blob)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CoreError::Config(format!("read trust file failed: {err}"))),
+    }
+}
+
 impl KeyringTrustStore {
     pub fn new(service: impl Into<String>) -> Self {
+        Self::with_store_dir(service, default_trust_store_dir())
+    }
+
+    pub fn with_store_dir(service: impl Into<String>, store_dir: impl Into<PathBuf>) -> Self {
         Self {
             service: service.into(),
+            store_dir: store_dir.into(),
+        }
+    }
+
+    fn devices_file_path(&self) -> PathBuf {
+        self.store_dir.join(format!(
+            "{}-devices.enc",
+            sanitize_store_prefix(&self.service)
+        ))
+    }
+
+    fn hosts_file_path(&self) -> PathBuf {
+        self.store_dir.join(format!(
+            "{}-hosts.enc",
+            sanitize_store_prefix(&self.service)
+        ))
+    }
+
+    fn load_or_create_master_key(&self) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+        let entry = keyring::Entry::new(&self.service, KEYRING_MASTER_KEY_USER)
+            .map_err(|e| CoreError::Config(format!("keyring master key entry failed: {e}")))?;
+
+        match entry.get_password() {
+            Ok(key_hex) => {
+                let key_hex = Zeroizing::new(key_hex);
+                let raw = Zeroizing::new(
+                    hex::decode(key_hex.trim())
+                        .map_err(|e| CoreError::Config(format!("invalid master key hex: {e}")))?,
+                );
+                let arr: [u8; 32] = raw
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| CoreError::Config("invalid master key length".into()))?;
+                Ok(Zeroizing::new(arr))
+            }
+            Err(keyring::Error::NoEntry) => {
+                let mut arr = Zeroizing::new([0u8; 32]);
+                rand::rng().fill_bytes(&mut *arr);
+                let key_hex = Zeroizing::new(hex::encode(*arr));
+                entry.set_password(&key_hex).map_err(|e| {
+                    CoreError::Config(format!("keyring store master key failed: {e}"))
+                })?;
+                Ok(arr)
+            }
+            Err(err) => Err(CoreError::Config(format!(
+                "keyring master key read failed: {err}"
+            ))),
         }
     }
 
     fn load_devices_map(&self) -> Result<HashMap<String, TrustedDevice>, CoreError> {
+        let path = self.devices_file_path();
+        let key = self.load_or_create_master_key()?;
+        if let Some(raw_toml) = read_encrypted_file(&path, &key, TRUSTED_DEVICES_AAD)? {
+            let list: TrustedDeviceList = toml::from_str(&raw_toml)
+                .map_err(|e| CoreError::Config(format!("invalid trusted store toml: {e}")))?;
+            return Ok(list
+                .devices
+                .into_iter()
+                .map(|d| (d.device_id.clone(), d))
+                .collect());
+        }
+
+        // One-time migration from legacy monolithic Windows Credential Manager entry.
         let entry = keyring::Entry::new(&self.service, KEYRING_TRUSTED_USER)
             .map_err(|e| CoreError::Config(format!("keyring entry failed: {e}")))?;
         match entry.get_password() {
             Ok(raw_toml) => {
+                let raw_toml = Zeroizing::new(raw_toml);
                 let list: TrustedDeviceList = toml::from_str(&raw_toml)
                     .map_err(|e| CoreError::Config(format!("invalid trusted store toml: {e}")))?;
-                Ok(list
+                let map: HashMap<String, TrustedDevice> = list
                     .devices
                     .into_iter()
                     .map(|d| (d.device_id.clone(), d))
-                    .collect())
+                    .collect();
+                self.save_devices_map(&map)?;
+                let _ = entry.delete_credential();
+                Ok(map)
             }
             Err(keyring::Error::NoEntry) => Ok(HashMap::new()),
             Err(err) => Err(CoreError::Config(format!("keyring read failed: {err}"))),
@@ -316,19 +513,36 @@ impl KeyringTrustStore {
     }
 
     fn save_devices_map(&self, map: &HashMap<String, TrustedDevice>) -> Result<(), CoreError> {
-        let entry = keyring::Entry::new(&self.service, KEYRING_TRUSTED_USER)
-            .map_err(|e| CoreError::Config(format!("keyring entry failed: {e}")))?;
+        let key = self.load_or_create_master_key()?;
         let payload = TrustedDeviceList {
             devices: map.values().cloned().collect(),
         };
-        let raw_toml = toml::to_string(&payload)
-            .map_err(|e| CoreError::Config(format!("serialize trusted store failed: {e}")))?;
-        entry
-            .set_password(&raw_toml)
-            .map_err(|e| CoreError::Config(format!("keyring write failed: {e}")))
+        let raw_toml = Zeroizing::new(
+            toml::to_string(&payload)
+                .map_err(|e| CoreError::Config(format!("serialize trusted store failed: {e}")))?,
+        );
+        write_encrypted_file_atomic(
+            &self.devices_file_path(),
+            &key,
+            TRUSTED_DEVICES_AAD,
+            &raw_toml,
+        )
     }
 
     fn load_hosts_map(&self) -> Result<HashMap<String, TrustedHost>, CoreError> {
+        let path = self.hosts_file_path();
+        let key = self.load_or_create_master_key()?;
+        if let Some(raw_toml) = read_encrypted_file(&path, &key, TRUSTED_HOSTS_AAD)? {
+            let list: TrustedHostList = toml::from_str(&raw_toml)
+                .map_err(|e| CoreError::Config(format!("invalid trusted hosts toml: {e}")))?;
+            return Ok(list
+                .hosts
+                .into_iter()
+                .map(|h| (h.device_id.clone(), h))
+                .collect());
+        }
+
+        // One-time migration from legacy monolithic Windows Credential Manager entry.
         let entry = keyring::Entry::new(&self.service, KEYRING_TRUSTED_HOSTS_USER)
             .map_err(|e| CoreError::Config(format!("keyring hosts entry failed: {e}")))?;
         match entry.get_password() {
@@ -336,11 +550,14 @@ impl KeyringTrustStore {
                 let raw_toml = Zeroizing::new(raw_toml);
                 let list: TrustedHostList = toml::from_str(&raw_toml)
                     .map_err(|e| CoreError::Config(format!("invalid trusted hosts toml: {e}")))?;
-                Ok(list
+                let map: HashMap<String, TrustedHost> = list
                     .hosts
                     .into_iter()
                     .map(|h| (h.device_id.clone(), h))
-                    .collect())
+                    .collect();
+                self.save_hosts_map(&map)?;
+                let _ = entry.delete_credential();
+                Ok(map)
             }
             Err(keyring::Error::NoEntry) => Ok(HashMap::new()),
             Err(err) => Err(CoreError::Config(format!(
@@ -350,8 +567,7 @@ impl KeyringTrustStore {
     }
 
     fn save_hosts_map(&self, map: &HashMap<String, TrustedHost>) -> Result<(), CoreError> {
-        let entry = keyring::Entry::new(&self.service, KEYRING_TRUSTED_HOSTS_USER)
-            .map_err(|e| CoreError::Config(format!("keyring hosts entry failed: {e}")))?;
+        let key = self.load_or_create_master_key()?;
         let payload = TrustedHostList {
             hosts: map.values().cloned().collect(),
         };
@@ -359,9 +575,7 @@ impl KeyringTrustStore {
             toml::to_string(&payload)
                 .map_err(|e| CoreError::Config(format!("serialize trusted hosts failed: {e}")))?,
         );
-        entry
-            .set_password(&raw_toml)
-            .map_err(|e| CoreError::Config(format!("keyring hosts write failed: {e}")))
+        write_encrypted_file_atomic(&self.hosts_file_path(), &key, TRUSTED_HOSTS_AAD, &raw_toml)
     }
 }
 
@@ -604,5 +818,74 @@ mod tests {
             .remove_trusted_host(&host.device_id())
             .expect("remove"));
         assert!(store.list_trusted_hosts().expect("list").is_empty());
+    }
+
+    #[test]
+    fn encrypted_trust_file_handles_many_devices_exceeding_2560_bytes() {
+        let dir = std::env::temp_dir().join(format!("fastdesk_trust_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let devices_path = dir.join("fastdesk-devices.enc");
+        let hosts_path = dir.join("fastdesk-hosts.enc");
+
+        let key = [0x42u8; 32];
+        let devices: Vec<TrustedDevice> = (0..30)
+            .map(|i| TrustedDevice {
+                device_id: format!("dev-{i:04}-abcdef0123456789"),
+                name: format!("Friend-PC-{i:02}"),
+                pubkey_hex: "aa".repeat(32),
+                token_hash_hex: "bb".repeat(32),
+                revoked: i % 7 == 0,
+            })
+            .collect();
+        let hosts: Vec<TrustedHost> = (0..30)
+            .map(|i| TrustedHost {
+                device_id: format!("host-{i:04}-0123456789abcdef"),
+                name: format!("Remote-Host-{i:02}"),
+                pubkey_hex: "cc".repeat(32),
+                room_id: format!("fd-room{i:02}"),
+                auth_token: "secret-auth-token-value-123456".into(),
+                mac_address: Some(format!("AA:BB:CC:DD:EE:{i:02X}")),
+            })
+            .collect();
+
+        let dev_toml = toml::to_string(&TrustedDeviceList {
+            devices: devices.clone(),
+        })
+        .expect("serialize devices");
+        let host_toml = toml::to_string(&TrustedHostList {
+            hosts: hosts.clone(),
+        })
+        .expect("serialize hosts");
+        assert!(dev_toml.len() > 2560);
+        assert!(host_toml.len() > 2560);
+
+        write_encrypted_file_atomic(&devices_path, &key, TRUSTED_DEVICES_AAD, &dev_toml)
+            .expect("write devices");
+        write_encrypted_file_atomic(&hosts_path, &key, TRUSTED_HOSTS_AAD, &host_toml)
+            .expect("write hosts");
+
+        let read_dev = read_encrypted_file(&devices_path, &key, TRUSTED_DEVICES_AAD)
+            .expect("read devices")
+            .expect("present");
+        let parsed_dev: TrustedDeviceList = toml::from_str(&read_dev).expect("parse devices");
+        assert_eq!(parsed_dev.devices, devices);
+
+        let read_host = read_encrypted_file(&hosts_path, &key, TRUSTED_HOSTS_AAD)
+            .expect("read hosts")
+            .expect("present");
+        let parsed_host: TrustedHostList = toml::from_str(&read_host).expect("parse hosts");
+        assert_eq!(parsed_host.hosts, hosts);
+
+        // Wrong AAD (file swap) must fail authentication
+        assert!(read_encrypted_file(&devices_path, &key, TRUSTED_HOSTS_AAD).is_err());
+
+        // Tampered ciphertext must fail authentication
+        let mut raw = std::fs::read(&devices_path).expect("raw bytes");
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        std::fs::write(&devices_path, &raw).expect("tamper write");
+        assert!(read_encrypted_file(&devices_path, &key, TRUSTED_DEVICES_AAD).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -22,9 +22,10 @@ use fastdesk_core::{
 };
 use fastdesk_input::{GamepadInjector, InputInjector, ViGEmBackend, Win32InputInjector};
 use fastdesk_network::{
-    build_room_ws_url, clamp_video_bitrate_bps, select_ice_bind_addrs, ConnectionMode,
-    FileTransferPeer, IncomingPacket, LanUdpTransport, LocalSignalingServer, NetworkInterfaceInfo,
-    SessionTransport, SignalingClient, WebRtcTransport, MAX_UDP_DATAGRAM_BYTES,
+    build_room_ws_url, clamp_video_bitrate_bps, select_ice_bind_addrs, AsyncFileTransferPeer,
+    ConnectionMode, FileTransferUiUpdate, IncomingPacket, LanUdpTransport, LocalSignalingServer,
+    NetworkInterfaceInfo, SessionTransport, SignalingClient, WebRtcTransport,
+    MAX_UDP_DATAGRAM_BYTES,
 };
 use fastdesk_protocol::{SignalingMessage, WireMessage};
 use parking_lot::Mutex;
@@ -41,6 +42,7 @@ pub enum HostTrustDecision {
 #[derive(Debug, Clone)]
 pub enum HostUiEvent {
     WaitingForClient,
+    WaitingLocked(String),
     Connecting,
     Connected {
         route_label: String,
@@ -52,6 +54,8 @@ pub enum HostUiEvent {
     },
     ClearTrustPrompt,
     TrustedClientsUpdated,
+    FileOfferPrompt(String),
+    ClearFileOfferPrompt,
     FileTransferStatus(String),
     ServiceStatus(HostServiceStatus),
     Metrics(SessionMetrics),
@@ -78,6 +82,7 @@ pub struct WebRtcHostArgs {
     pub trust_decision_rx: Option<mpsc::UnboundedReceiver<HostTrustDecision>>,
     pub receive_dir: Option<Arc<Mutex<PathBuf>>>,
     pub file_send_rx: Option<mpsc::UnboundedReceiver<PathBuf>>,
+    pub file_offer_decision_rx: Option<mpsc::UnboundedReceiver<bool>>,
 }
 
 /// Returns the deterministic personal Room ID derived from this machine's persistent `DeviceIdentity`.
@@ -196,8 +201,9 @@ fn spawn_capture_encode_thread(
                             session_id,
                             event = "capture_error",
                             error = %err,
-                            "DXGI capture frame error"
+                            "DXGI capture frame error; backing off 500ms before retry"
                         );
+                        std::thread::sleep(Duration::from_millis(500));
                     }
                 }
             } else {
@@ -416,7 +422,9 @@ pub async fn run_host_server(
     let mut injector = Win32InputInjector::new(enable_input);
     let mut gamepad_injector: GamepadInjector<ViGEmBackend> = GamepadInjector::new(enable_input);
     let mut elevated_input = ElevatedInputClient::new();
-    let mut lan_file_peer = FileTransferPeer::new(default_receive_dir());
+    let lan_file_peer = AsyncFileTransferPeer::new_lan(default_receive_dir());
+    let (lan_file_out_tx, mut lan_file_out_rx) =
+        mpsc::unbounded_channel::<(SocketAddr, Vec<WireMessage>, Option<FileTransferUiUpdate>)>();
     let mut seen_seqs = [0u32; 16];
     let mut seen_cursor = 0usize;
 
@@ -457,6 +465,11 @@ pub async fn run_host_server(
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!(session_id = "none", event = "host_shutdown", "Ctrl+C received");
                 break;
+            }
+            Some((peer_addr, replies, _ui)) = lan_file_out_rx.recv() => {
+                for r in replies {
+                    let _ = transport.send_control_to(peer_addr, &r).await;
+                }
             }
             _ = metrics_tick.tick() => {
                 if let Some(sess) = &active {
@@ -687,12 +700,19 @@ pub async fn run_host_server(
                     }
                     other => {
                         if let Some(sess) = active.as_mut().filter(|s| s.peer == from) {
-                            if let Some((replies, _ui)) = lan_file_peer.handle_message(&other) {
-                                sess.heartbeat.mark_rx();
-                                for r in replies {
-                                    let _ = transport.send_control_to(from, &r).await;
+                            sess.heartbeat.mark_rx();
+                            let peer_clone = lan_file_peer.clone();
+                            let out_tx = lan_file_out_tx.clone();
+                            tokio::spawn(async move {
+                                if let Some((mut replies, ui_opt)) = peer_clone.handle_message(other).await {
+                                    // Headless LAN server has no interactive prompt; reject unsolicited offers cleanly.
+                                    if ui_opt.as_ref().is_some_and(|u| u.awaiting_confirm) {
+                                        let (rej, _) = peer_clone.respond_pending_offer(false).await;
+                                        replies.extend(rej);
+                                    }
+                                    let _ = out_tx.send((from, replies, ui_opt));
                                 }
-                            }
+                            });
                         }
                     }
                 }
@@ -868,11 +888,29 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
             res = SignalingClient::connect(&ws_url) => match res {
                 Ok(s) => s,
                 Err(err) => {
-                    tracing::warn!(session_id = "signaling", event = "signaling_retry", error = %err, "Signaling connect failed; retrying in 2s");
-                    emit_host_event(&event_tx, HostUiEvent::Error(format!("Signaling: {err}")));
-                    tokio::select! {
-                        _ = stop_notify.notified() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    let msg = err.to_string();
+                    let is_locked = msg.contains("403") || msg.to_ascii_lowercase().contains("room locked");
+                    if is_locked {
+                        tracing::warn!(session_id = "signaling", event = "signaling_room_locked", error = %msg, "Signaling room temporarily locked (403); waiting 15s before retry");
+                        emit_host_event(
+                            &event_tx,
+                            HostUiEvent::WaitingLocked(
+                                "Đang chờ (phòng tạm khóa do sai mã quá nhiều lần)".into(),
+                            ),
+                        );
+                        tokio::select! {
+                            _ = stop_notify.notified() => break,
+                            _ = tokio::signal::ctrl_c() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(15)) => continue,
+                        }
+                    } else {
+                        tracing::warn!(session_id = "signaling", event = "signaling_retry", error = %msg, "Signaling connect failed; retrying in 2s");
+                        emit_host_event(&event_tx, HostUiEvent::Error(format!("Signaling: {msg}")));
+                        tokio::select! {
+                            _ = stop_notify.notified() => break,
+                            _ = tokio::signal::ctrl_c() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                        }
                     }
                 }
             }
@@ -1207,7 +1245,9 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
         let _ = elevated_input.try_release_all();
         let _ = injector.release_all();
         let _ = gamepad_injector.release_all();
-        let mut file_peer = FileTransferPeer::new(receive_dir_shared.lock().clone());
+        let file_peer = AsyncFileTransferPeer::new(receive_dir_shared.lock().clone());
+        let (file_out_tx, mut file_out_rx) =
+            mpsc::unbounded_channel::<(Vec<WireMessage>, Option<FileTransferUiUpdate>)>();
         let config = AppConfig::default();
         let video_cfg = VideoConfig {
             width: config.target_width,
@@ -1427,19 +1467,53 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
                     }
                 } => {
                     if let Some(path) = maybe_path {
-                        match file_peer.start_send(&path) {
-                            Ok((msgs, ui)) => {
-                                emit_host_event(&event_tx, HostUiEvent::FileTransferStatus(ui.label));
-                                for m in msgs {
-                                    if let Err(err) = transport.send_control(&m).await {
-                                        emit_host_event(&event_tx, HostUiEvent::FileTransferStatus(format!("Lỗi gửi file: {err}")));
-                                        break;
-                                    }
+                        emit_host_event(
+                            &event_tx,
+                            HostUiEvent::FileTransferStatus("Đang chuẩn bị file (tính SHA-256)...".into()),
+                        );
+                        let peer_clone = file_peer.clone();
+                        let tx_out = file_out_tx.clone();
+                        let ev_tx_err = event_tx.clone();
+                        tokio::spawn(async move {
+                            match peer_clone.start_send(path).await {
+                                Ok((msgs, ui)) => {
+                                    let _ = tx_out.send((msgs, Some(ui)));
+                                }
+                                Err(err) => {
+                                    emit_host_event(&ev_tx_err, HostUiEvent::FileTransferStatus(format!("Không thể gửi file: {err}")));
                                 }
                             }
-                            Err(err) => {
-                                emit_host_event(&event_tx, HostUiEvent::FileTransferStatus(format!("Không thể gửi file: {err}")));
-                            }
+                        });
+                    }
+                }
+                maybe_offer_dec = async {
+                    match args.file_offer_decision_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(accepted) = maybe_offer_dec {
+                        emit_host_event(&event_tx, HostUiEvent::ClearFileOfferPrompt);
+                        let peer_clone = file_peer.clone();
+                        let tx_out = file_out_tx.clone();
+                        tokio::spawn(async move {
+                            let (msgs, ui) = peer_clone.respond_pending_offer(accepted).await;
+                            let _ = tx_out.send((msgs, Some(ui)));
+                        });
+                    }
+                }
+                Some((msgs, ui_opt)) = file_out_rx.recv() => {
+                    if let Some(ui) = ui_opt {
+                        if ui.awaiting_confirm {
+                            emit_host_event(&event_tx, HostUiEvent::FileOfferPrompt(ui.label));
+                        } else {
+                            emit_host_event(&event_tx, HostUiEvent::FileTransferStatus(ui.label));
+                        }
+                    }
+                    for m in msgs {
+                        if let Err(err) = transport.send_control(&m).await {
+                            tracing::warn!(session_id, event = "host_file_send_error", error = %err, "Failed sending file message");
+                            break;
                         }
                     }
                 }
@@ -1515,21 +1589,22 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
                             break;
                         }
                         other => {
-                            if matches!(other, WireMessage::FileOffer { .. }) {
-                                file_peer.set_receive_dir(receive_dir_shared.lock().clone());
-                            }
-                            if let Some((replies, ui_opt)) = file_peer.handle_message(&other) {
-                                heartbeat.mark_rx();
-                                if let Some(ui) = ui_opt {
-                                    emit_host_event(&event_tx, HostUiEvent::FileTransferStatus(ui.label));
+                            let recv_dir = if matches!(other, WireMessage::FileOffer { .. }) {
+                                Some(receive_dir_shared.lock().clone())
+                            } else {
+                                None
+                            };
+                            let peer_clone = file_peer.clone();
+                            let tx_out = file_out_tx.clone();
+                            heartbeat.mark_rx();
+                            tokio::spawn(async move {
+                                if let Some(dir) = recv_dir {
+                                    peer_clone.set_receive_dir(dir).await;
                                 }
-                                for r in replies {
-                                    if let Err(err) = transport.send_control(&r).await {
-                                        tracing::warn!(session_id, event = "host_file_send_error", error = %err, "Failed sending file message");
-                                        break;
-                                    }
+                                if let Some((replies, ui_opt)) = peer_clone.handle_message(other).await {
+                                    let _ = tx_out.send((replies, ui_opt));
                                 }
-                            }
+                            });
                         }
                     }
                 }
@@ -1539,9 +1614,10 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
         let _ = elevated_input.try_release_all();
         let _ = injector.release_all();
         let _ = gamepad_injector.release_all();
-        drop(file_peer);
+        let _ = file_peer.cancel_active().await;
         stop.store(true, Ordering::Relaxed);
         emit_host_event(&event_tx, HostUiEvent::ClearTrustPrompt);
+        emit_host_event(&event_tx, HostUiEvent::ClearFileOfferPrompt);
         notify_send.notify_waiters();
         let _ = tokio::task::spawn_blocking(move || {
             let _ = capture_thread.join();

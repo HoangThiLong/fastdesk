@@ -17,6 +17,8 @@ export component HostView inherits Rectangle {
     in property <string> host-metrics-text: "";
     in-out property <string> receive-dir: "";
     in property <string> file-transfer-status: "";
+    in property <bool> file-offer-visible: false;
+    in property <string> file-offer-text: "";
     in property <bool> service-running: false;
     in property <string> service-status-text: "Service: Đang kiểm tra...";
     in property <bool> trust-prompt-visible: false;
@@ -31,6 +33,7 @@ export component HostView inherits Rectangle {
     callback privacy-mode-toggled(bool);
     callback open-receive-dir-clicked();
     callback send-file-clicked();
+    callback respond-file-offer-clicked(bool);
     callback refresh-service-clicked();
     callback start-host-clicked(string, string, int, bool);
     callback stop-host-clicked();
@@ -227,6 +230,37 @@ export component HostView inherits Rectangle {
                                 color: Theme.status-connected;
                                 font-size: 11px;
                                 wrap: word-wrap;
+                            }
+                            if root.file-offer-visible: Rectangle {
+                                background: #132238;
+                                border-color: Theme.accent;
+                                border-width: 1px;
+                                border-radius: 8px;
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: root.file-offer-text;
+                                        color: Theme.text-primary;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                    }
+                                    Button {
+                                        text: "Chấp nhận";
+                                        primary: true;
+                                        clicked => {
+                                            root.respond-file-offer-clicked(true);
+                                        }
+                                    }
+                                    Button {
+                                        text: "Từ chối";
+                                        clicked => {
+                                            root.respond-file-offer-clicked(false);
+                                        }
+                                    }
+                                }
                             }
                         }
 

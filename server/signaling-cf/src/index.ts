@@ -24,7 +24,7 @@ export default {
 
     const roomId = url.searchParams.get("room")?.trim();
     const role = url.searchParams.get("role")?.trim();
-    if (!roomId || roomId.length > 64 || (role !== "host" && role !== "client")) {
+    if (!roomId || roomId.length > 64 || (role !== "host" && role !== "client" && role !== "probe")) {
       return new Response("Invalid room or role", { status: 400 });
     }
 

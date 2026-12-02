@@ -1497,6 +1497,7 @@ dependencies = [
  "hex",
  "keyring",
  "rand",
+ "ring",
  "serde",
  "sha2",
  "thiserror 2.0.21",

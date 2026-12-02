@@ -36,6 +36,8 @@ export component MainWindow inherits Window {
     in-out property <string> host-metrics-text: "";
     in-out property <string> host-receive-dir: "";
     in-out property <string> host-file-status: "";
+    in-out property <bool> host-file-offer-visible: false;
+    in-out property <string> host-file-offer-text: "";
     in-out property <bool> host-service-running: false;
     in-out property <string> host-service-status-text: "Service: Đang kiểm tra...";
     in-out property <bool> host-trust-prompt-visible: false;
@@ -69,6 +71,7 @@ export component MainWindow inherits Window {
     in-out property <bool> remote-control-enabled: false;
     in-out property <bool> file-transfer-visible: false;
     in-out property <bool> file-transfer-active: false;
+    in-out property <bool> file-transfer-awaiting-confirm: false;
     in-out property <float> file-transfer-progress: 0.0;
     in-out property <string> file-transfer-label: "";
     in-out property <image> video-frame;
@@ -85,6 +88,7 @@ export component MainWindow inherits Window {
     callback host-privacy-mode-toggled(bool);
     callback host-open-receive-dir-requested();
     callback host-send-file-requested();
+    callback host-respond-file-offer(bool);
     callback host-refresh-service-requested();
     callback host-start-requested(string, string, int, bool);
     callback host-stop-requested();
@@ -99,13 +103,15 @@ export component MainWindow inherits Window {
     callback connect-lan-requested(string);
     callback toggle-control-requested();
     callback send-file-requested();
+    callback respond-file-offer-requested(bool);
     callback cancel-file-transfer-requested();
     callback disconnect-requested();
     callback pointer-moved(float, float, float, float);
     callback pointer-button(int, bool, float, float, float, float);
     callback pointer-cancel();
     callback pointer-scrolled(float, float);
-    callback key-input(string, bool);
+    callback key-input(string, bool, bool, bool, bool, bool);
+    callback focus-released();
 
     if root.active-page == "home": HomeView {
         width: 100%;
@@ -138,6 +144,8 @@ export component MainWindow inherits Window {
         host-metrics-text: root.host-metrics-text;
         receive-dir <=> root.host-receive-dir;
         file-transfer-status: root.host-file-status;
+        file-offer-visible: root.host-file-offer-visible;
+        file-offer-text: root.host-file-offer-text;
         service-running: root.host-service-running;
         service-status-text: root.host-service-status-text;
         trust-prompt-visible: root.host-trust-prompt-visible;
@@ -164,6 +172,9 @@ export component MainWindow inherits Window {
         }
         send-file-clicked => {
             root.host-send-file-requested();
+        }
+        respond-file-offer-clicked(accepted) => {
+            root.host-respond-file-offer(accepted);
         }
         refresh-service-clicked => {
             root.host-refresh-service-requested();
@@ -243,6 +254,7 @@ export component MainWindow inherits Window {
         uac-prompt-active: root.uac-prompt-active;
         file-transfer-visible: root.file-transfer-visible;
         file-transfer-active: root.file-transfer-active;
+        file-transfer-awaiting-confirm: root.file-transfer-awaiting-confirm;
         file-transfer-progress: root.file-transfer-progress;
         file-transfer-label: root.file-transfer-label;
         video-frame: root.video-frame;
@@ -252,6 +264,9 @@ export component MainWindow inherits Window {
         }
         send-file-clicked => {
             root.send-file-requested();
+        }
+        respond-file-offer-clicked(accepted) => {
+            root.respond-file-offer-requested(accepted);
         }
         cancel-file-transfer-clicked => {
             root.cancel-file-transfer-requested();
@@ -271,8 +286,11 @@ export component MainWindow inherits Window {
         pointer-scrolled(dx, dy) => {
             root.pointer-scrolled(dx, dy);
         }
-        key-input(text, pressed) => {
-            root.key-input(text, pressed);
+        key-input(text, pressed, ctrl, shift, alt, meta) => {
+            root.key-input(text, pressed, ctrl, shift, alt, meta);
+        }
+        focus-released => {
+            root.focus-released();
         }
     }
 }

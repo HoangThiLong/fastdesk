@@ -27,7 +27,7 @@ pub use file_transfer::{
     compute_file_sha256, default_receive_dir, format_bytes_human, open_directory_in_explorer,
     pick_file_dialog, sanitize_file_name, unique_destination_path, FileReceiverSession,
     FileSenderSession, FILE_ACK_STRIDE_BYTES, FILE_CHUNK_SIZE, FILE_WINDOW_BYTES,
-    MAX_TRANSFER_FILE_BYTES,
+    LAN_FILE_ACK_STRIDE_BYTES, LAN_FILE_CHUNK_SIZE, MAX_TRANSFER_FILE_BYTES,
 };
 pub use session::{
     process_working_set_mb, HeartbeatTracker, LatestQueue, MetricsAggregator, SessionFsm,

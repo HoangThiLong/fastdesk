@@ -29,6 +29,7 @@ pub struct HostSessionHandle {
     enable_input: Arc<AtomicBool>,
     trust_decision_tx: mpsc::UnboundedSender<HostTrustDecision>,
     file_send_tx: mpsc::UnboundedSender<PathBuf>,
+    file_offer_decision_tx: mpsc::UnboundedSender<bool>,
     session_connected: Arc<AtomicBool>,
     curtain: Arc<PrivacyCurtainController>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -47,13 +48,32 @@ impl HostSessionHandle {
         let _ = self.file_send_tx.send(path);
     }
 
-    pub fn shutdown(mut self) {
+    pub fn respond_file_offer(&self, accepted: bool) {
+        let _ = self.file_offer_decision_tx.send(accepted);
+    }
+
+    pub fn signal_stop(&self) {
         self.session_connected.store(false, Ordering::Release);
         let _ = self.curtain.set_active(false);
         self.stop.store(true, Ordering::Relaxed);
         self.stop_notify.notify_waiters();
+    }
+
+    pub fn shutdown(mut self) {
+        self.signal_stop();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
+        }
+    }
+
+    pub fn shutdown_async(mut self) {
+        self.signal_stop();
+        if let Some(handle) = self.thread.take() {
+            let _ = std::thread::Builder::new()
+                .name("fastdesk-host-shutdown".into())
+                .spawn(move || {
+                    let _ = handle.join();
+                });
         }
     }
 }
@@ -171,6 +191,18 @@ pub fn wire_host_ui(
         });
     });
 
+    let weak_file_resp = window.as_weak();
+    let host_file_resp = Arc::clone(&active_host);
+    window.on_host_respond_file_offer(move |accepted| {
+        if let Some(win) = weak_file_resp.upgrade() {
+            win.set_host_file_offer_visible(false);
+            win.set_host_file_offer_text("".into());
+        }
+        if let Some(sess) = host_file_resp.lock().as_ref() {
+            sess.respond_file_offer(accepted);
+        }
+    });
+
     let weak_priv = window.as_weak();
     let priv_toggle = Arc::clone(&privacy_desired);
     let conn_priv = Arc::clone(&session_connected);
@@ -274,8 +306,9 @@ pub fn wire_host_ui(
             return;
         }
 
-        if let Some(old) = host_start.lock().take() {
-            old.shutdown();
+        let prev_host = host_start.lock().take();
+        if let Some(ref prev) = prev_host {
+            prev.signal_stop();
         }
 
         let bitrate_kbps = bitrate_kbps_from_index(bitrate_idx);
@@ -286,6 +319,7 @@ pub fn wire_host_ui(
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let (trust_tx, trust_rx) = mpsc::unbounded_channel();
         let (file_send_tx, file_send_rx) = mpsc::unbounded_channel();
+        let (file_offer_decision_tx, file_offer_decision_rx) = mpsc::unbounded_channel();
 
         let dir_txt = win.get_host_receive_dir().trim().to_string();
         if !dir_txt.is_empty() {
@@ -295,6 +329,8 @@ pub fn wire_host_ui(
         win.set_host_running(true);
         win.set_host_metrics_text("".into());
         win.set_host_file_status("".into());
+        win.set_host_file_offer_visible(false);
+        win.set_host_file_offer_text("".into());
         win.set_host_trust_prompt_visible(false);
         win.set_error_message("".into());
         win.set_status_code("connecting".into());
@@ -315,6 +351,9 @@ pub fn wire_host_ui(
         let recv_dir_bg = Arc::clone(&receive_dir_shared);
 
         let thread = std::thread::spawn(move || {
+            if let Some(prev) = prev_host {
+                prev.shutdown();
+            }
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .enable_all()
@@ -375,6 +414,11 @@ pub fn wire_host_ui(
                                     win.set_status_code("connecting".into());
                                     win.set_status_label("Đang kết nối...".into());
                                 }
+                                HostUiEvent::WaitingLocked(label) => {
+                                    win.set_status_code("connecting".into());
+                                    win.set_status_label(label.into());
+                                    win.set_error_message("".into());
+                                }
                                 HostUiEvent::Connected { route_label } => {
                                     win.set_status_code("connected".into());
                                     win.set_status_label(route_label.into());
@@ -398,6 +442,14 @@ pub fn wire_host_ui(
                                 }
                                 HostUiEvent::TrustedClientsUpdated => {
                                     set_host_trusted_clients_model(&win, load_host_trusted_rows());
+                                }
+                                HostUiEvent::FileOfferPrompt(prompt_text) => {
+                                    win.set_host_file_offer_text(prompt_text.into());
+                                    win.set_host_file_offer_visible(true);
+                                }
+                                HostUiEvent::ClearFileOfferPrompt => {
+                                    win.set_host_file_offer_visible(false);
+                                    win.set_host_file_offer_text("".into());
                                 }
                                 HostUiEvent::FileTransferStatus(text) => {
                                     win.set_host_file_status(text.into());
@@ -449,6 +501,7 @@ pub fn wire_host_ui(
                     trust_decision_rx: Some(trust_rx),
                     receive_dir: Some(recv_dir_bg),
                     file_send_rx: Some(file_send_rx),
+                    file_offer_decision_rx: Some(file_offer_decision_rx),
                 })
                 .await;
 
@@ -485,6 +538,7 @@ pub fn wire_host_ui(
             enable_input: enable_input_flag,
             trust_decision_tx: trust_tx,
             file_send_tx,
+            file_offer_decision_tx,
             session_connected: Arc::clone(&conn_start),
             curtain: Arc::clone(&curtain_start),
             thread: Some(thread),
@@ -499,7 +553,7 @@ pub fn wire_host_ui(
         conn_stop.store(false, Ordering::Release);
         let _ = curtain_stop.set_active(false);
         if let Some(old) = host_stop.lock().take() {
-            old.shutdown();
+            old.shutdown_async();
         }
         if let Some(win) = weak_stop.upgrade() {
             win.set_host_running(false);

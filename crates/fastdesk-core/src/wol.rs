@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 use crate::CoreError;
 
@@ -14,7 +14,172 @@ const VIRTUAL_NIC_KEYWORDS: &[&str] = &[
     "bluetooth",
     "teredo",
     "isatap",
+    "tap-windows",
+    "wintun",
+    "wireguard",
+    "zerotier",
+    "radmin",
 ];
+
+/// Locale-independent network adapter metadata retrieved from Win32 `GetAdaptersAddresses`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Win32AdapterInfo {
+    pub friendly_name: String,
+    pub description: String,
+    pub mac: Option<String>,
+    pub ips: Vec<IpAddr>,
+    pub has_gateway: bool,
+    pub is_up: bool,
+    pub is_virtual_hint: bool,
+}
+
+#[cfg(windows)]
+unsafe fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 512 && *ptr.0.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr.0, len))
+}
+
+/// Enumerates local Windows network adapters using `GetAdaptersAddresses` (locale-independent).
+#[cfg(windows)]
+pub fn enumerate_win32_adapters() -> Vec<Win32AdapterInfo> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX,
+        IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+
+    const IF_TYPE_TUNNEL: u32 = 131;
+
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_INCLUDE_PREFIX;
+    let mut size: u32 = 16 * 1024;
+    let mut aligned_buf: Vec<u64> = Vec::new();
+    let mut got_ok = false;
+
+    for _ in 0..4 {
+        aligned_buf.resize((size as usize).div_ceil(8), 0);
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_UNSPEC.0),
+                flags,
+                None,
+                Some(aligned_buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut size,
+            )
+        };
+        if rc == NO_ERROR.0 {
+            got_ok = true;
+            break;
+        }
+        if rc != ERROR_BUFFER_OVERFLOW.0 {
+            return Vec::new();
+        }
+    }
+
+    if !got_ok || aligned_buf.is_empty() {
+        return Vec::new();
+    }
+
+    let mut adapters = Vec::new();
+    let mut cur = aligned_buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !cur.is_null() {
+        let a = unsafe { &*cur };
+        let friendly_name = unsafe { pwstr_to_string(a.FriendlyName) };
+        let description = unsafe { pwstr_to_string(a.Description) };
+        let is_up = a.OperStatus == IfOperStatusUp;
+        let has_gateway = !a.FirstGatewayAddress.is_null();
+
+        let mac = if a.PhysicalAddressLength == 6 {
+            let mut raw = [0u8; 6];
+            raw.copy_from_slice(&a.PhysicalAddress[..6]);
+            if raw == [0u8; 6] {
+                None
+            } else {
+                Some(format_mac_address(&raw))
+            }
+        } else {
+            None
+        };
+
+        let mut ips = Vec::new();
+        let mut ua = a.FirstUnicastAddress;
+        while !ua.is_null() {
+            let ua_ref = unsafe { &*ua };
+            let sa = ua_ref.Address.lpSockaddr;
+            if !sa.is_null() {
+                let family = unsafe { (*sa).sa_family };
+                if family == AF_INET {
+                    let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                    let b = unsafe { sin.sin_addr.S_un.S_un_b };
+                    ips.push(IpAddr::V4(Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4)));
+                } else if family == AF_INET6 {
+                    let sin6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
+                    let bytes = unsafe { sin6.sin6_addr.u.Byte };
+                    ips.push(IpAddr::V6(Ipv6Addr::from(bytes)));
+                }
+            }
+            ua = ua_ref.Next;
+        }
+
+        let low_name = friendly_name.to_ascii_lowercase();
+        let low_desc = description.to_ascii_lowercase();
+        let is_virtual_hint = a.IfType == IF_TYPE_SOFTWARE_LOOPBACK
+            || a.IfType == IF_TYPE_TUNNEL
+            || VIRTUAL_NIC_KEYWORDS
+                .iter()
+                .any(|kw| low_name.contains(kw) || low_desc.contains(kw));
+
+        adapters.push(Win32AdapterInfo {
+            friendly_name,
+            description,
+            mac,
+            ips,
+            has_gateway,
+            is_up,
+            is_virtual_hint,
+        });
+
+        cur = a.Next;
+    }
+
+    adapters
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_win32_adapters() -> Vec<Win32AdapterInfo> {
+    Vec::new()
+}
+
+/// Selects the primary physical NIC MAC address from `Win32AdapterInfo` records.
+pub fn select_primary_mac_from_adapters(
+    adapters: &[Win32AdapterInfo],
+    preferred_ips: &[IpAddr],
+) -> Option<String> {
+    let is_physical = |a: &&Win32AdapterInfo| a.is_up && a.mac.is_some() && !a.is_virtual_hint;
+
+    if let Some(best) = adapters
+        .iter()
+        .find(|a| is_physical(a) && a.ips.iter().any(|ip| preferred_ips.contains(ip)))
+    {
+        return best.mac.clone();
+    }
+    if let Some(with_gw) = adapters.iter().find(|a| is_physical(a) && a.has_gateway) {
+        return with_gw.mac.clone();
+    }
+    adapters
+        .iter()
+        .find(is_physical)
+        .and_then(|a| a.mac.clone())
+}
 
 /// Parses a MAC address from `"AA:BB:CC:DD:EE:FF"`, `"AA-BB-CC-DD-EE-FF"`, or `"AABBCCDDEEFF"`.
 pub fn parse_mac_address(raw: &str) -> Result<[u8; 6], CoreError> {
@@ -205,20 +370,14 @@ pub fn parse_primary_mac_from_ipconfig_all(
     adapters.into_iter().find(is_physical).and_then(|a| a.mac)
 }
 
-/// Detects this machine's primary physical MAC address (`"AA:BB:CC:DD:EE:FF"`) without popping a console window.
+/// Detects this machine's primary physical MAC address (`"AA:BB:CC:DD:EE:FF"`) via Win32
+/// `GetAdaptersAddresses` (locale-independent, no subprocess window).
 pub fn detect_primary_mac_address() -> Option<String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new("ipconfig")
-            .arg("/all")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let adapters = enumerate_win32_adapters();
         let preferred: Vec<IpAddr> = detect_default_route_ipv4().into_iter().collect();
-        parse_primary_mac_from_ipconfig_all(&text, &preferred)
+        select_primary_mac_from_adapters(&adapters, &preferred)
     }
     #[cfg(not(windows))]
     {
@@ -296,5 +455,49 @@ Wireless LAN adapter Wi-Fi:
         assert_eq!(n, 102);
         assert_eq!(&buf[..6], &[0xFF; 6]);
         assert_eq!(&buf[6..12], &[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]);
+    }
+
+    #[test]
+    fn selects_primary_mac_from_win32_adapters_excluding_virtual() {
+        let adapters = vec![
+            Win32AdapterInfo {
+                friendly_name: "Ethernet 4".into(),
+                description: "Hyper-V Virtual Ethernet Adapter".into(),
+                mac: Some("00:15:5D:AA:BB:CC".into()),
+                ips: vec![IpAddr::V4(Ipv4Addr::new(172, 20, 0, 1))],
+                has_gateway: false,
+                is_up: true,
+                is_virtual_hint: true,
+            },
+            Win32AdapterInfo {
+                friendly_name: "Ethernet".into(),
+                description: "Realtek Gaming GbE Family Controller".into(),
+                mac: Some("10:20:30:40:50:60".into()),
+                ips: vec![],
+                has_gateway: false,
+                is_up: false,
+                is_virtual_hint: false,
+            },
+            Win32AdapterInfo {
+                friendly_name: "WLAN".into(),
+                description: "Intel(R) Wi-Fi 6E AX211".into(),
+                mac: Some("A4:5E:60:C1:D2:E3".into()),
+                ips: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55))],
+                has_gateway: true,
+                is_up: true,
+                is_virtual_hint: false,
+            },
+        ];
+        let preferred = [IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55))];
+        assert_eq!(
+            select_primary_mac_from_adapters(&adapters, &preferred),
+            Some("A4:5E:60:C1:D2:E3".to_string())
+        );
+
+        #[cfg(windows)]
+        {
+            let enumerated = enumerate_win32_adapters();
+            assert!(!enumerated.is_empty());
+        }
     }
 }

@@ -119,6 +119,7 @@ fn main() -> Result<()> {
                 trust_decision_rx: None,
                 receive_dir: None,
                 file_send_rx: None,
+                file_offer_decision_rx: None,
             })
             .await;
         }

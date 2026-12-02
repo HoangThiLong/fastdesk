@@ -15,7 +15,7 @@ pub use gamepad::{
     apply_stick_deadzone, GamepadBackend, GamepadInjector, GamepadSnapshot, ViGEmBackend,
     MAX_GAMEPADS,
 };
-pub use keymap::{is_extended_vk, slint_key_to_vk, vk_to_scancode};
+pub use keymap::{is_extended_vk, slint_key_to_vk, slint_key_to_vk_with_modifiers, vk_to_scancode};
 pub use win32::{
     MouseButtonGuard, Win32InputInjector, BUTTON_HOLD_TIMEOUT, BUTTON_SILENCE_TIMEOUT,
 };

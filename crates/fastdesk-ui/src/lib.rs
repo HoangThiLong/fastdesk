@@ -97,6 +97,11 @@ impl VideoSurface {
         }
     }
 
+    /// Returns the current video frame dimensions `(width, height)`.
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.buffer.width(), self.buffer.height())
+    }
+
     /// Copies RGBA bytes into the pre-allocated buffer and returns a Slint `Image`.
     pub fn update_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) -> Option<Image> {
         if self.buffer.width() != width || self.buffer.height() != height {
@@ -132,6 +137,7 @@ pub fn apply_session_state(window: &MainWindow, state: &SessionState) {
             window.set_has_metrics_snapshot(false);
             window.set_file_transfer_visible(false);
             window.set_file_transfer_active(false);
+            window.set_file_transfer_awaiting_confirm(false);
             window.set_file_transfer_progress(0.0);
             window.set_file_transfer_label("".into());
             window.set_uac_prompt_active(false);

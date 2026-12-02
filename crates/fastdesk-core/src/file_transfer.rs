@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-/// Maximum payload per `FileChunk` (well within WebRTC/SCTP 64 KiB message limits).
+/// Maximum payload per `FileChunk` over WebRTC (well within SCTP 64 KiB message limits).
 pub const FILE_CHUNK_SIZE: usize = 16 * 1024;
+
+/// Maximum payload per `FileChunk` over LAN UDP so header + postcard frame fits within MTU (`< 1200 B`).
+pub const LAN_FILE_CHUNK_SIZE: usize = 1024;
 
 /// Sliding window of unacknowledged bytes allowed in flight before pausing sender reads.
 pub const FILE_WINDOW_BYTES: u64 = 128 * 1024;
@@ -13,8 +16,11 @@ pub const FILE_WINDOW_BYTES: u64 = 128 * 1024;
 /// Receiver emits `FileAck` every 64 KiB written to advance the sliding window and UI progress.
 pub const FILE_ACK_STRIDE_BYTES: u64 = 64 * 1024;
 
-/// Upper safety limit per transfer (2 GiB).
-pub const MAX_TRANSFER_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Receiver ack stride when chunk size is capped for LAN UDP (`<= 1400 B`).
+pub const LAN_FILE_ACK_STRIDE_BYTES: u64 = 4 * 1024;
+
+/// Upper safety quota per transfer (512 MiB).
+pub const MAX_TRANSFER_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Resolves the default local directory for incoming FastDesk file transfers
 /// (`%USERPROFILE%\Downloads\FastDesk`, falling back to `./FastDeskDownloads`).
@@ -182,6 +188,8 @@ pub struct FileSenderSession {
     pub file_size: u64,
     pub sha256_hex: String,
     file: File,
+    chunk_size: usize,
+    window_bytes: u64,
     pub accepted: bool,
     pub sent_offset: u64,
     pub acked_offset: u64,
@@ -192,6 +200,14 @@ pub struct FileSenderSession {
 
 impl FileSenderSession {
     pub fn open(transfer_id: u64, path: &Path) -> Result<Self, String> {
+        Self::open_with_chunk_size(transfer_id, path, FILE_CHUNK_SIZE)
+    }
+
+    pub fn open_with_chunk_size(
+        transfer_id: u64,
+        path: &Path,
+        chunk_size: usize,
+    ) -> Result<Self, String> {
         let meta = fs::metadata(path)
             .map_err(|e| format!("Không đọc được file '{}': {e}", path.display()))?;
         if !meta.is_file() {
@@ -211,6 +227,12 @@ impl FileSenderSession {
             .unwrap_or("file.bin");
         let file_name = sanitize_file_name(raw_name);
         let file = File::open(path).map_err(|e| format!("Không mở được file để gửi: {e}"))?;
+        let clamped_chunk = chunk_size.clamp(256, FILE_CHUNK_SIZE);
+        let window_bytes = if clamped_chunk <= LAN_FILE_CHUNK_SIZE {
+            8 * 1024
+        } else {
+            FILE_WINDOW_BYTES
+        };
 
         Ok(Self {
             transfer_id,
@@ -218,6 +240,8 @@ impl FileSenderSession {
             file_size,
             sha256_hex,
             file,
+            chunk_size: clamped_chunk,
+            window_bytes,
             accepted: false,
             sent_offset: 0,
             acked_offset: 0,
@@ -236,16 +260,16 @@ impl FileSenderSession {
         Ok(())
     }
 
-    /// Reads the next batch of `(offset, data)` chunks fitting within [`FILE_WINDOW_BYTES`].
+    /// Reads the next batch of `(offset, data)` chunks fitting within the active window.
     pub fn next_chunks(&mut self) -> Result<Vec<(u64, Vec<u8>)>, String> {
         if !self.accepted || self.cancelled || self.finished {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
         while self.sent_offset < self.file_size
-            && self.sent_offset.saturating_sub(self.acked_offset) < FILE_WINDOW_BYTES
+            && self.sent_offset.saturating_sub(self.acked_offset) < self.window_bytes
         {
-            let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+            let mut buf = vec![0u8; self.chunk_size];
             let n = self
                 .file
                 .read(&mut buf)
@@ -372,7 +396,7 @@ impl FileReceiverSession {
         self.hasher.update(data);
         self.received_bytes = end;
 
-        if self.received_bytes.saturating_sub(self.last_acked_bytes) >= FILE_ACK_STRIDE_BYTES
+        if self.received_bytes.saturating_sub(self.last_acked_bytes) >= LAN_FILE_ACK_STRIDE_BYTES
             || self.received_bytes == self.expected_size
         {
             self.last_acked_bytes = self.received_bytes;

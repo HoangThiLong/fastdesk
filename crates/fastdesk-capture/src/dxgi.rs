@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -19,17 +19,21 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO,
 };
+
+const DUPLICATE_RETRY_ATTEMPTS: usize = 3;
+const DUPLICATE_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 use crate::scaler::{copy_bgra_rows, downscale_bgra_nearest};
 use crate::{CaptureError, CapturedFrame, PixelFormat, ScreenCapturer};
 
-struct FrameGuard<'a> {
-    duplication: &'a IDXGIOutputDuplication,
+struct FrameGuard {
+    duplication: IDXGIOutputDuplication,
 }
 
-impl Drop for FrameGuard<'_> {
+impl Drop for FrameGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = self.duplication.ReleaseFrame();
@@ -51,7 +55,7 @@ pub struct DxgiCapturer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
-    duplication: IDXGIOutputDuplication,
+    duplication: Option<IDXGIOutputDuplication>,
     src_width: u32,
     src_height: u32,
     target_width: u32,
@@ -175,7 +179,7 @@ impl DxgiCapturer {
             device,
             context,
             output,
-            duplication,
+            duplication: Some(duplication),
             src_width,
             src_height,
             target_width,
@@ -309,26 +313,106 @@ impl DxgiCapturer {
         })
     }
 
+    fn rebuild_scaler_and_staging(&mut self, src_w: u32, src_h: u32) -> Result<(), CaptureError> {
+        let gpu_scaler = if src_w != self.target_width || src_h != self.target_height {
+            match Self::create_gpu_scaler(
+                &self.device,
+                &self.context,
+                src_w,
+                src_h,
+                self.target_width,
+                self.target_height,
+            ) {
+                Ok(scaler) => Some(scaler),
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = "local",
+                        event = "dxgi_gpu_scaler_rebuild_fallback",
+                        error = %err,
+                        "Falling back to CPU downscaler after display mode change"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let (staging_w, staging_h) = if gpu_scaler.is_some()
+            || (src_w == self.target_width && src_h == self.target_height)
+        {
+            (self.target_width, self.target_height)
+        } else {
+            (src_w, src_h)
+        };
+        let staging_tex = Self::create_staging_texture(&self.device, staging_w, staging_h)?;
+
+        self.gpu_scaler = gpu_scaler;
+        self.staging_tex = staging_tex;
+        self.src_width = src_w;
+        self.src_height = src_h;
+        Ok(())
+    }
+
     fn recreate_duplication(&mut self) -> Result<(), CaptureError> {
         tracing::warn!(
             session_id = "local",
             event = "dxgi_recreate",
-            "Recreating DXGI OutputDuplication after ACCESS_LOST"
+            "Recreating DXGI OutputDuplication after ACCESS_LOST or mode change"
         );
-        self.duplication = unsafe { self.output.DuplicateOutput(&self.device) }
-            .map_err(|e| CaptureError::Platform(format!("DuplicateOutput recreate failed: {e}")))?;
-        Ok(())
+        // CRITICAL: release the dead IDXGIOutputDuplication COM interface BEFORE calling
+        // DuplicateOutput again, otherwise Windows returns DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.
+        self.duplication = None;
+        unsafe { self.context.Flush() };
+
+        let mut last_err = String::from("DuplicateOutput recreate failed");
+        for attempt in 1..=DUPLICATE_RETRY_ATTEMPTS {
+            match unsafe { self.output.DuplicateOutput(&self.device) } {
+                Ok(dup) => {
+                    let desc = unsafe { dup.GetDesc() };
+                    let new_w = desc.ModeDesc.Width;
+                    let new_h = desc.ModeDesc.Height;
+                    if new_w != self.src_width || new_h != self.src_height {
+                        tracing::info!(
+                            session_id = "local",
+                            event = "dxgi_mode_changed",
+                            old = format!("{}x{}", self.src_width, self.src_height),
+                            new = format!("{new_w}x{new_h}"),
+                            "Rebuilding D3D11 scaler and staging texture for new display resolution"
+                        );
+                        self.rebuild_scaler_and_staging(new_w, new_h)?;
+                    }
+                    self.duplication = Some(dup);
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = format!("DuplicateOutput recreate failed (attempt {attempt}/{DUPLICATE_RETRY_ATTEMPTS}): {e}");
+                    if attempt < DUPLICATE_RETRY_ATTEMPTS {
+                        std::thread::sleep(DUPLICATE_RETRY_DELAY);
+                    }
+                }
+            }
+        }
+        Err(CaptureError::Platform(last_err))
     }
 }
 
 impl ScreenCapturer for DxgiCapturer {
     fn capture_next(&mut self, timeout_ms: u32) -> Result<Option<&CapturedFrame>, CaptureError> {
+        if self.duplication.is_none() {
+            self.recreate_duplication()?;
+            return Ok(None);
+        }
+
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_resource: Option<IDXGIResource> = None;
 
-        let res = unsafe {
-            self.duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_resource)
+        let res = {
+            let dup = self
+                .duplication
+                .as_ref()
+                .expect("duplication checked above");
+            unsafe { dup.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_resource) }
         };
 
         if let Err(err) = res {
@@ -336,7 +420,7 @@ impl ScreenCapturer for DxgiCapturer {
             if code == DXGI_ERROR_WAIT_TIMEOUT {
                 return Ok(None);
             }
-            if code == DXGI_ERROR_ACCESS_LOST {
+            if code == DXGI_ERROR_ACCESS_LOST || code == DXGI_ERROR_INVALID_CALL {
                 self.recreate_duplication()?;
                 return Ok(None);
             }
@@ -346,7 +430,11 @@ impl ScreenCapturer for DxgiCapturer {
         }
 
         let _guard = FrameGuard {
-            duplication: &self.duplication,
+            duplication: self
+                .duplication
+                .as_ref()
+                .expect("duplication valid")
+                .clone(),
         };
 
         if frame_info.AccumulatedFrames == 0 && frame_info.LastPresentTime == 0 {

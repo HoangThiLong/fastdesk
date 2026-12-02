@@ -19,6 +19,7 @@ export component StreamView inherits Rectangle {
     in property <bool> uac-prompt-active: false;
     in property <bool> file-transfer-visible: false;
     in property <bool> file-transfer-active: false;
+    in property <bool> file-transfer-awaiting-confirm: false;
     in property <float> file-transfer-progress: 0.0;
     in property <string> file-transfer-label: "";
     in property <image> video-frame;
@@ -26,13 +27,15 @@ export component StreamView inherits Rectangle {
 
     callback toggle-control-clicked();
     callback send-file-clicked();
+    callback respond-file-offer-clicked(bool);
     callback cancel-file-transfer-clicked();
     callback disconnect-clicked();
     callback pointer-moved(float, float, float, float);
     callback pointer-button(int, bool, float, float, float, float);
     callback pointer-cancel();
     callback pointer-scrolled(float, float);
-    callback key-input(string, bool);
+    callback key-input(string, bool, bool, bool, bool, bool);
+    callback focus-released();
 
     background: #05070A;
 
@@ -64,16 +67,34 @@ export component StreamView inherits Rectangle {
         video-focus := FocusScope {
             vertical-stretch: 1;
 
+            focus-lost(_reason) => {
+                root.focus-released();
+            }
+
             key-pressed(event) => {
                 if root.remote-control-enabled {
-                    root.key-input(event.text, true);
+                    root.key-input(
+                        event.text,
+                        true,
+                        event.modifiers.control,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                        event.modifiers.meta
+                    );
                 }
                 accept
             }
 
             key-released(event) => {
                 if root.remote-control-enabled {
-                    root.key-input(event.text, false);
+                    root.key-input(
+                        event.text,
+                        false,
+                        event.modifiers.control,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                        event.modifiers.meta
+                    );
                 }
                 accept
             }
@@ -165,7 +186,7 @@ export component StreamView inherits Rectangle {
                     horizontal-stretch: 1;
                 }
 
-                Rectangle {
+                if !root.file-transfer-awaiting-confirm: Rectangle {
                     width: 220px;
                     height: 10px;
                     y: (parent.height - self.height) / 2;
@@ -182,7 +203,22 @@ export component StreamView inherits Rectangle {
                     }
                 }
 
-                Button {
+                if root.file-transfer-awaiting-confirm: Button {
+                    text: "Chấp nhận";
+                    primary: true;
+                    clicked => {
+                        root.respond-file-offer-clicked(true);
+                    }
+                }
+
+                if root.file-transfer-awaiting-confirm: Button {
+                    text: "Từ chối";
+                    clicked => {
+                        root.respond-file-offer-clicked(false);
+                    }
+                }
+
+                if !root.file-transfer-awaiting-confirm: Button {
                     text: root.file-transfer-active ? "Hủy" : "Đóng";
                     clicked => {
                         root.cancel-file-transfer-clicked();
