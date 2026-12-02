@@ -1,0 +1,153 @@
+import { Theme } from "../themes/dark.slint";
+
+export component HomeView inherits Rectangle {
+    in property <string> status-code: "idle";
+    in property <string> status-label: "Chưa kết nối";
+    in property <string> error-message: "";
+
+    callback host-selected();
+    callback client-selected();
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        padding: 32px;
+        spacing: 20px;
+
+        VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: 28px;
+
+            VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: "FastDesk";
+                    color: Theme.text-primary;
+                    font-size: 32px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Truyền màn hình & điều khiển từ xa qua WebRTC H.264";
+                    color: Theme.text-muted;
+                    font-size: 14px;
+                    horizontal-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 20px;
+
+                Rectangle {
+                    width: 260px;
+                    height: 148px;
+                    border-radius: 12px;
+                    background: host-touch.has-hover ? Theme.elevated : Theme.surface;
+                    border-width: 1px;
+                    border-color: host-touch.has-hover ? Theme.accent : Theme.border;
+
+                    VerticalLayout {
+                        padding: 22px;
+                        alignment: center;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Làm Host";
+                            color: Theme.text-primary;
+                            font-size: 20px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Tạo phòng và chia sẻ màn hình máy này cho thiết bị khác";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    host-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.host-selected();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 260px;
+                    height: 148px;
+                    border-radius: 12px;
+                    background: client-touch.has-hover ? Theme.elevated : Theme.surface;
+                    border-width: 1px;
+                    border-color: client-touch.has-hover ? Theme.accent : Theme.border;
+
+                    VerticalLayout {
+                        padding: 22px;
+                        alignment: center;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Kết nối tới Host";
+                            color: Theme.text-primary;
+                            font-size: 20px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Nhập Room ID & mã 6 số để xem hoặc điều khiển máy chủ";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    client-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.client-selected();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom unified status bar
+        Rectangle {
+            height: 40px;
+            border-radius: 8px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 10px;
+                alignment: start;
+
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    y: (parent.height - self.height) / 2;
+                    background: root.status-code == "connected" ? Theme.status-connected
+                        : root.status-code == "connecting" ? Theme.status-connecting
+                        : root.status-code == "error" ? Theme.status-error
+                        : Theme.status-idle;
+                }
+
+                Text {
+                    text: root.error-message != "" ? root.error-message : root.status-label;
+                    color: root.status-code == "error" ? #FCA5A5 : Theme.text-primary;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

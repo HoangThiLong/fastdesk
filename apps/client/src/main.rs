@@ -9,17 +9,21 @@ use fastdesk_core::{
     init_tracing, DeviceIdentity, HeartbeatTracker, LatestQueue, LocalRuntimeConfig,
     MetricsAggregator, SessionState,
 };
+use fastdesk_host::ui_glue::wire_host_ui;
 use fastdesk_input::slint_key_to_vk;
 use fastdesk_network::{
-    build_room_ws_url, enumerate_network_interfaces, log_startup_network_interfaces,
-    probe_nat_mapping, select_ice_bind_addrs, FrameReassembler, IncomingPacket, LanUdpTransport,
-    ReassembleStatus, SessionTransport, SignalingClient, WebRtcTransport, MAX_UDP_DATAGRAM_BYTES,
+    build_room_ws_url, clamp_video_bitrate_bps, enumerate_network_interfaces,
+    log_startup_network_interfaces, probe_nat_mapping, select_ice_bind_addrs, ConnectionMode,
+    FrameReassembler, IncomingPacket, LanUdpTransport, ReassembleStatus, SessionTransport,
+    SignalingClient, WebRtcTransport, MAX_UDP_DATAGRAM_BYTES,
 };
 use fastdesk_protocol::{
     map_client_pos_to_video_norm, ButtonState, InputEvent, MouseButton, SignalingMessage,
     WireMessage,
 };
-use fastdesk_ui::{apply_session_state, MainWindow, VideoSurface};
+use fastdesk_ui::{
+    apply_connected_route, apply_session_metrics, apply_session_state, MainWindow, VideoSurface,
+};
 use parking_lot::Mutex;
 use slint::{ComponentHandle, Weak};
 
@@ -30,6 +34,7 @@ enum ClientTarget {
         signaling_url_override: Option<String>,
         room: String,
         pairing_code: String,
+        requested_bitrate_kbps: Option<u32>,
         force_relay: bool,
         stun_only: bool,
     },
@@ -279,6 +284,7 @@ fn start_client_session(
                     signaling_url_override,
                     room,
                     pairing_code,
+                    requested_bitrate_kbps,
                     force_relay,
                     stun_only,
                 } => {
@@ -286,6 +292,7 @@ fn start_client_session(
                         signaling_url_override,
                         room,
                         pairing_code,
+                        requested_bitrate_kbps,
                         force_relay,
                         stun_only,
                         weak_window,
@@ -390,6 +397,7 @@ async fn run_lan_udp_client_loop(
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(win) = weak_conn.upgrade() {
             apply_session_state(&win, &SessionState::Connected);
+            apply_connected_route(&win, "Đã kết nối (LAN UDP)", "LAN UDP");
         }
     });
 
@@ -419,6 +427,12 @@ async fn run_lan_udp_client_loop(
                     ram_mb = format!("{:.1}", snap.ram_mb),
                     "Client 30s session metrics"
                 );
+                let weak_metrics = weak_window.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_metrics.upgrade() {
+                        apply_session_metrics(&win, &snap);
+                    }
+                });
             }
             _ = inp_net.mouse_notify.notified() => {
                 let pos = inp_net.latest_mouse.lock().take();
@@ -554,6 +568,7 @@ async fn run_webrtc_client_loop(
     signaling_url_override: Option<String>,
     room: String,
     pairing_code: String,
+    requested_bitrate_kbps: Option<u32>,
     force_relay: bool,
     stun_only: bool,
     weak_window: Weak<MainWindow>,
@@ -758,10 +773,17 @@ async fn run_webrtc_client_loop(
         "Connected to FastDesk Host over WebRTC H.264"
     );
 
+    let (route_status, route_short) = match route.mode {
+        ConnectionMode::DirectP2P => ("Đã kết nối (Direct P2P)", "Direct P2P"),
+        ConnectionMode::Relay => ("Đã kết nối (Relay)", "Relay"),
+        ConnectionMode::Unknown => ("Đã kết nối", "WebRTC"),
+    };
+
     let weak_conn = weak_window.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(win) = weak_conn.upgrade() {
             apply_session_state(&win, &SessionState::Connected);
+            apply_connected_route(&win, route_status, route_short);
         }
     });
 
@@ -774,6 +796,17 @@ async fn run_webrtc_client_loop(
     let mut heartbeat = HeartbeatTracker::new(Duration::from_secs(6));
     let mut metrics = MetricsAggregator::new();
     let mut prev_transport_drops = 0u64;
+    let mut pending_bitrate_kbps = requested_bitrate_kbps;
+    if let Some(kbps) = pending_bitrate_kbps {
+        if transport.input_channels_ready()
+            && transport
+                .send_control(&WireMessage::SetBitrate { bitrate_kbps: kbps })
+                .await
+                .is_ok()
+        {
+            pending_bitrate_kbps = None;
+        }
+    }
 
     while !stop_net.load(Ordering::Relaxed) {
         while let Some(frame) = transport.pop_video_frame() {
@@ -807,6 +840,12 @@ async fn run_webrtc_client_loop(
                     ram_mb = format!("{:.1}", snap.ram_mb),
                     "WebRTC Client 30s session metrics"
                 );
+                let weak_metrics = weak_window.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_metrics.upgrade() {
+                        apply_session_metrics(&win, &snap);
+                    }
+                });
             }
             _ = inp_net.mouse_notify.notified() => {
                 let pos = inp_net.latest_mouse.lock().take();
@@ -846,6 +885,16 @@ async fn run_webrtc_client_loop(
                 }
             }
             _ = retry_interval.tick() => {
+                if let Some(kbps) = pending_bitrate_kbps {
+                    if transport.input_channels_ready()
+                        && transport
+                            .send_control(&WireMessage::SetBitrate { bitrate_kbps: kbps })
+                            .await
+                            .is_ok()
+                    {
+                        pending_bitrate_kbps = None;
+                    }
+                }
                 let to_retry: Vec<(u32, InputEvent)> = {
                     let mut pending = inp_net.pending_reliable.lock();
                     let now = Instant::now();
@@ -943,6 +992,7 @@ fn parse_connect_target(raw: &str) -> Result<ClientTarget, String> {
             signaling_url_override: None,
             room,
             pairing_code: code,
+            requested_bitrate_kbps: None,
             force_relay: false,
             stun_only: false,
         });
@@ -965,6 +1015,7 @@ fn parse_connect_target(raw: &str) -> Result<ClientTarget, String> {
             signaling_url_override: Some(base.to_string()),
             room,
             pairing_code: code,
+            requested_bitrate_kbps: None,
             force_relay: false,
             stun_only: false,
         });
@@ -987,6 +1038,12 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cli_webrtc = args.iter().any(|a| a == "--webrtc");
     let cli_stun_only = args.iter().any(|a| a == "--stun-only");
+    let cli_force_relay = args.iter().any(|a| a == "--force-relay");
+    let cli_enable_input = args.iter().any(|a| a == "--enable-input");
+    let cli_signaling_url = cli_value(&args, "--signaling-url");
+    let cli_bitrate_kbps = cli_value(&args, "--bitrate-kbps")
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|kbps| clamp_video_bitrate_bps(kbps.saturating_mul(1000)) / 1000);
     let cli_nat_probe = args.iter().any(|a| a == "--nat-probe");
 
     if cli_nat_probe {
@@ -1001,34 +1058,82 @@ fn main() -> Result<()> {
     }
 
     let window = MainWindow::new()?;
+    window.set_active_page("home".into());
+    window.set_can_go_home(true);
+    window.set_remote_control_enabled(cli_enable_input);
     apply_session_state(&window, &SessionState::Disconnected);
+
+    let active_host = wire_host_ui(
+        &window,
+        ifaces,
+        cli_signaling_url.clone(),
+        cli_force_relay,
+        cli_stun_only,
+    );
+
+    let weak_nav_home = window.as_weak();
+    window.on_navigate_home(move || {
+        if let Some(win) = weak_nav_home.upgrade() {
+            win.set_active_page("home".into());
+            win.set_error_message("".into());
+            if !win.get_is_connecting() && !win.get_host_running() {
+                win.set_status_code("idle".into());
+                win.set_status_label("Chưa kết nối".into());
+            }
+        }
+    });
+
+    let weak_nav_host = window.as_weak();
+    window.on_navigate_host(move || {
+        if let Some(win) = weak_nav_host.upgrade() {
+            win.set_active_page("host".into());
+            win.set_error_message("".into());
+        }
+    });
+
+    let weak_nav_client = window.as_weak();
+    window.on_navigate_client(move || {
+        if let Some(win) = weak_nav_client.upgrade() {
+            win.set_active_page("client".into());
+            win.set_error_message("".into());
+        }
+    });
 
     let surface = Arc::new(Mutex::new(VideoSurface::new(1280, 720)));
     let active_session = Arc::new(Mutex::new(Option::<ClientSessionHandle>::None));
 
-    let weak_connect = window.as_weak();
-    let sess_connect = Arc::clone(&active_session);
-    let surf_connect = Arc::clone(&surface);
-    window.on_connect_requested(move |addr_text| {
-        let Some(win) = weak_connect.upgrade() else {
+    let weak_lan = window.as_weak();
+    let sess_lan = Arc::clone(&active_session);
+    let surf_lan = Arc::clone(&surface);
+    let sig_override_lan = cli_signaling_url.clone();
+    window.on_connect_lan_requested(move |addr_text| {
+        let Some(win) = weak_lan.upgrade() else {
             return;
         };
         let raw = addr_text.to_string();
         match parse_connect_target(&raw) {
             Ok(mut target) => {
                 if let ClientTarget::WebRtc {
-                    ref mut stun_only, ..
+                    ref mut stun_only,
+                    ref mut force_relay,
+                    ref mut signaling_url_override,
+                    ref mut requested_bitrate_kbps,
+                    ..
                 } = target
                 {
                     *stun_only = cli_stun_only;
+                    *force_relay = cli_force_relay;
+                    if signaling_url_override.is_none() {
+                        *signaling_url_override = sig_override_lan.clone();
+                    }
+                    *requested_bitrate_kbps = cli_bitrate_kbps;
                 }
-                if let Some(old) = sess_connect.lock().take() {
+                if let Some(old) = sess_lan.lock().take() {
                     old.shutdown();
                 }
                 apply_session_state(&win, &SessionState::Connecting);
-                let handle =
-                    start_client_session(target, weak_connect.clone(), Arc::clone(&surf_connect));
-                *sess_connect.lock() = Some(handle);
+                let handle = start_client_session(target, weak_lan.clone(), Arc::clone(&surf_lan));
+                *sess_lan.lock() = Some(handle);
             }
             Err(err) => {
                 apply_session_state(&win, &SessionState::Error(err));
@@ -1036,18 +1141,71 @@ fn main() -> Result<()> {
         }
     });
 
+    let weak_webrtc = window.as_weak();
+    let sess_webrtc = Arc::clone(&active_session);
+    let surf_webrtc = Arc::clone(&surface);
+    let sig_override_webrtc = cli_signaling_url.clone();
+    window.on_connect_webrtc_requested(move |room_text, code_text| {
+        let Some(win) = weak_webrtc.upgrade() else {
+            return;
+        };
+        let room = room_text.trim().to_string();
+        let pairing_code = code_text.trim().to_string();
+        if room.is_empty() {
+            apply_session_state(
+                &win,
+                &SessionState::Error("Vui lòng nhập Room ID (vd: fd-f4n58h)".into()),
+            );
+            return;
+        }
+        if pairing_code.len() != 6 || !pairing_code.chars().all(|c| c.is_ascii_digit()) {
+            apply_session_state(
+                &win,
+                &SessionState::Error("Vui lòng nhập mã ghép cặp gồm 6 chữ số".into()),
+            );
+            return;
+        }
+        if let Some(old) = sess_webrtc.lock().take() {
+            old.shutdown();
+        }
+        apply_session_state(&win, &SessionState::Connecting);
+        let handle = start_client_session(
+            ClientTarget::WebRtc {
+                signaling_url_override: sig_override_webrtc.clone(),
+                room,
+                pairing_code,
+                requested_bitrate_kbps: cli_bitrate_kbps,
+                force_relay: cli_force_relay,
+                stun_only: cli_stun_only,
+            },
+            weak_webrtc.clone(),
+            Arc::clone(&surf_webrtc),
+        );
+        *sess_webrtc.lock() = Some(handle);
+    });
+
+    let weak_toggle_ctl = window.as_weak();
+    window.on_toggle_control_requested(move || {
+        if let Some(win) = weak_toggle_ctl.upgrade() {
+            let next = !win.get_remote_control_enabled();
+            win.set_remote_control_enabled(next);
+        }
+    });
+
     if cli_webrtc {
         let room = cli_value(&args, "--room").unwrap_or_else(|| "fastdesk-task4".to_string());
         let pairing_code = cli_value(&args, "--code").unwrap_or_default();
-        let signaling_url_override = cli_value(&args, "--signaling-url");
-        let force_relay = args.iter().any(|a| a == "--force-relay");
+        window.set_active_page("client".into());
+        window.set_room_id(room.clone().into());
+        window.set_pairing_code(pairing_code.clone().into());
         apply_session_state(&window, &SessionState::Connecting);
         let handle = start_client_session(
             ClientTarget::WebRtc {
-                signaling_url_override,
+                signaling_url_override: cli_signaling_url,
                 room,
                 pairing_code,
-                force_relay,
+                requested_bitrate_kbps: cli_bitrate_kbps,
+                force_relay: cli_force_relay,
                 stun_only: cli_stun_only,
             },
             window.as_weak(),
@@ -1129,6 +1287,9 @@ fn main() -> Result<()> {
 
     if let Some(old) = active_session.lock().take() {
         old.shutdown();
+    }
+    if let Some(running_host) = active_host.lock().take() {
+        running_host.shutdown();
     }
     Ok(())
 }

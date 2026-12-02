@@ -26,8 +26,8 @@ use webrtc::runtime::Runtime;
 use crate::NetworkError;
 
 pub const DEFAULT_VIDEO_BITRATE_BPS: u32 = 3_000_000;
-pub const MIN_VIDEO_BITRATE_BPS: u32 = 2_000_000;
-pub const MAX_VIDEO_BITRATE_BPS: u32 = 4_000_000;
+pub const MIN_VIDEO_BITRATE_BPS: u32 = 1_500_000;
+pub const MAX_VIDEO_BITRATE_BPS: u32 = 8_000_000;
 pub const H264_CLOCK_RATE: u32 = 90_000;
 pub const H264_PAYLOAD_TYPE: u8 = 102;
 pub const H264_RTX_PAYLOAD_TYPE: u8 = 103;
@@ -966,5 +966,15 @@ mod tests {
         assert!(summary.has_sps);
         assert!(summary.has_pps);
         assert!(summary.has_idr);
+    }
+
+    #[test]
+    fn clamps_bitrate_within_1500_to_8000_kbps() {
+        assert_eq!(clamp_video_bitrate_bps(500_000), 1_500_000);
+        assert_eq!(clamp_video_bitrate_bps(1_500_000), 1_500_000);
+        assert_eq!(clamp_video_bitrate_bps(3_000_000), 3_000_000);
+        assert_eq!(clamp_video_bitrate_bps(5_000_000), 5_000_000);
+        assert_eq!(clamp_video_bitrate_bps(8_000_000), 8_000_000);
+        assert_eq!(clamp_video_bitrate_bps(20_000_000), 8_000_000);
     }
 }

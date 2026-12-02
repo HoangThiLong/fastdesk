@@ -1,7 +1,7 @@
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,13 @@ use fastdesk_core::{
     flush_ice_noise_warnings, reset_ice_noise_counters, DeviceIdentity, IceTransportPolicy,
     LatestQueue, LocalRuntimeConfig,
 };
+use fastdesk_input::{
+    classify_wire_message_channel, InputChannelKind, MouseButtonGuard, MouseMoveCoalescer,
+    UnreliableLossTracker, INPUT_HEARTBEAT_INTERVAL, MOUSE_COALESCE_INTERVAL,
+};
 use fastdesk_protocol::{
-    decode_message, encode_message, InputEvent, SignalingMessage, WireMessage,
+    decode_message, encode_message, ButtonState, InputEvent, MouseButton, SignalingMessage,
+    WireMessage,
 };
 use parking_lot::Mutex;
 use rtc::interceptor::Slot;
@@ -46,6 +51,117 @@ use crate::{NetworkError, SessionTransport, SignalingClient, TransportStats};
 
 pub const DC_INPUT_UNRELIABLE: &str = "input-unreliable";
 pub const DC_INPUT_RELIABLE: &str = "input-reliable";
+
+/// Snapshot of packet counts, 16 ms mouse coalescing, and heartbeat loss across input DataChannels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputChannelStats {
+    pub unreliable_tx_packets: u64,
+    pub unreliable_rx_packets: u64,
+    pub unreliable_coalesced_moves: u64,
+    pub unreliable_heartbeat_tx: u64,
+    pub unreliable_heartbeat_rx: u64,
+    pub unreliable_heartbeat_lost: u64,
+    pub unreliable_tx_dropped_not_ready: u64,
+    pub reliable_tx_packets: u64,
+    pub reliable_rx_packets: u64,
+    pub auto_released_buttons: u64,
+}
+
+#[derive(Default)]
+struct InputChannelState {
+    unreliable_tx_packets: AtomicU64,
+    unreliable_rx_packets: AtomicU64,
+    unreliable_coalesced_moves: AtomicU64,
+    unreliable_heartbeat_tx: AtomicU64,
+    unreliable_heartbeat_rx: AtomicU64,
+    unreliable_heartbeat_lost: AtomicU64,
+    unreliable_tx_dropped_not_ready: AtomicU64,
+    reliable_tx_packets: AtomicU64,
+    reliable_rx_packets: AtomicU64,
+    auto_released_buttons: AtomicU64,
+    coalescer: Mutex<MouseMoveCoalescer>,
+    loss_tracker: Mutex<UnreliableLossTracker>,
+    button_guard: Mutex<MouseButtonGuard>,
+    hb_seq: AtomicU32,
+    unreliable_pump_running: AtomicBool,
+    reliable_watchdog_running: AtomicBool,
+}
+
+impl InputChannelState {
+    fn snapshot(&self) -> InputChannelStats {
+        InputChannelStats {
+            unreliable_tx_packets: self.unreliable_tx_packets.load(Ordering::Relaxed),
+            unreliable_rx_packets: self.unreliable_rx_packets.load(Ordering::Relaxed),
+            unreliable_coalesced_moves: self.unreliable_coalesced_moves.load(Ordering::Relaxed),
+            unreliable_heartbeat_tx: self.unreliable_heartbeat_tx.load(Ordering::Relaxed),
+            unreliable_heartbeat_rx: self.unreliable_heartbeat_rx.load(Ordering::Relaxed),
+            unreliable_heartbeat_lost: self.unreliable_heartbeat_lost.load(Ordering::Relaxed),
+            unreliable_tx_dropped_not_ready: self
+                .unreliable_tx_dropped_not_ready
+                .load(Ordering::Relaxed),
+            reliable_tx_packets: self.reliable_tx_packets.load(Ordering::Relaxed),
+            reliable_rx_packets: self.reliable_rx_packets.load(Ordering::Relaxed),
+            auto_released_buttons: self.auto_released_buttons.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn extract_mouse_button(msg: &WireMessage) -> Option<(MouseButton, ButtonState)> {
+    match msg {
+        WireMessage::Input(InputEvent::MouseButton { button, state })
+        | WireMessage::ReliableInput {
+            event: InputEvent::MouseButton { button, state },
+            ..
+        } => Some((*button, *state)),
+        _ => None,
+    }
+}
+
+fn wire_message_kind_label(msg: &WireMessage) -> &'static str {
+    match msg {
+        WireMessage::Input(InputEvent::MouseMove { .. }) => "MouseMove",
+        WireMessage::Input(InputEvent::MouseWheel { .. }) => "MouseWheel",
+        WireMessage::Input(InputEvent::MouseButton { .. }) => "MouseButton",
+        WireMessage::Input(InputEvent::KeyEvent { .. }) => "KeyEvent",
+        WireMessage::ReliableInput {
+            event: InputEvent::MouseButton { .. },
+            ..
+        } => "ReliableMouseButton",
+        WireMessage::ReliableInput {
+            event: InputEvent::KeyEvent { .. },
+            ..
+        } => "ReliableKeyEvent",
+        WireMessage::ReliableInput { .. } => "ReliableInput",
+        WireMessage::InputHeartbeat { .. } => "InputHeartbeat",
+        WireMessage::InputAck { .. } => "InputAck",
+        WireMessage::Ping { .. } => "Ping",
+        WireMessage::Pong { .. } => "Pong",
+        WireMessage::RequestKeyframe => "RequestKeyframe",
+        WireMessage::SetBitrate { .. } => "SetBitrate",
+        WireMessage::Disconnect => "Disconnect",
+        WireMessage::Hello { .. } => "Hello",
+        WireMessage::HelloAck { .. } => "HelloAck",
+    }
+}
+
+fn log_input_channel_stats(reason: &str, stats: InputChannelStats) {
+    tracing::info!(
+        session_id = "input",
+        event = "input_channel_stats",
+        reason,
+        unreliable_tx = stats.unreliable_tx_packets,
+        unreliable_rx = stats.unreliable_rx_packets,
+        coalesced_moves = stats.unreliable_coalesced_moves,
+        hb_tx = stats.unreliable_heartbeat_tx,
+        hb_rx = stats.unreliable_heartbeat_rx,
+        hb_lost = stats.unreliable_heartbeat_lost,
+        unreliable_dropped_not_ready = stats.unreliable_tx_dropped_not_ready,
+        reliable_tx = stats.reliable_tx_packets,
+        reliable_rx = stats.reliable_rx_packets,
+        auto_released_buttons = stats.auto_released_buttons,
+        "Input DataChannel packet and coalescing summary"
+    );
+}
 
 /// Extracts normalized `a=fingerprint:...` lines from an SDP string for Ed25519 anti-MITM signing.
 pub fn extract_sdp_fingerprints(sdp: &str) -> String {
@@ -128,6 +244,7 @@ struct PeerEvents {
     gather_tx: mpsc::UnboundedSender<RTCIceGatheringState>,
     dc_unreliable: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
     dc_reliable: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
+    input_state: Arc<InputChannelState>,
     incoming_tx: mpsc::Sender<WireMessage>,
     remote_video_track: Arc<Mutex<Option<Arc<dyn TrackRemote>>>>,
     video_queue: Arc<LatestQueue<IncomingVideoFrame>>,
@@ -137,28 +254,267 @@ struct PeerEvents {
     pli_sent_count: Arc<AtomicU64>,
 }
 
+fn spawn_unreliable_pump(
+    runtime: Arc<dyn Runtime>,
+    slot: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
+    input_state: Arc<InputChannelState>,
+) {
+    if input_state
+        .unreliable_pump_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    runtime.clone().spawn(Box::pin(async move {
+        let mut tick = runtime.interval(MOUSE_COALESCE_INTERVAL);
+        let mut last_hb = runtime.now();
+
+        loop {
+            tick.tick().await;
+            let Some(dc) = slot.lock().clone() else {
+                break;
+            };
+            let now = runtime.now();
+
+            let pending_move = {
+                let mut coalescer = input_state.coalescer.lock();
+                let pos = coalescer.pop_ready(now);
+                input_state
+                    .unreliable_coalesced_moves
+                    .store(coalescer.coalesced_count(), Ordering::Relaxed);
+                pos
+            };
+            if let Some((x_norm, y_norm)) = pending_move {
+                let msg = WireMessage::Input(InputEvent::MouseMove { x_norm, y_norm });
+                if let Ok(payload) = encode_message(&msg) {
+                    if dc.send(BytesMut::from(payload.as_slice())).await.is_ok() {
+                        let tx = input_state
+                            .unreliable_tx_packets
+                            .fetch_add(1, Ordering::Relaxed)
+                            + 1;
+                        tracing::debug!(
+                            session_id = "input",
+                            event = "input_packet_tx",
+                            channel = DC_INPUT_UNRELIABLE,
+                            kind = "MouseMoveCoalesced",
+                            tx_total = tx,
+                            "Flushed 16ms coalesced MouseMove over unreliable DataChannel"
+                        );
+                    }
+                }
+            }
+
+            if now.saturating_duration_since(last_hb) >= INPUT_HEARTBEAT_INTERVAL {
+                last_hb = now;
+                let seq = input_state.hb_seq.fetch_add(1, Ordering::Relaxed);
+                let hb = WireMessage::InputHeartbeat { seq };
+                if let Ok(payload) = encode_message(&hb) {
+                    if dc.send(BytesMut::from(payload.as_slice())).await.is_ok() {
+                        let tx = input_state
+                            .unreliable_tx_packets
+                            .fetch_add(1, Ordering::Relaxed)
+                            + 1;
+                        let hb_tx = input_state
+                            .unreliable_heartbeat_tx
+                            .fetch_add(1, Ordering::Relaxed)
+                            + 1;
+                        tracing::debug!(
+                            session_id = "input",
+                            event = "input_packet_tx",
+                            channel = DC_INPUT_UNRELIABLE,
+                            kind = "InputHeartbeat",
+                            seq,
+                            hb_tx,
+                            tx_total = tx,
+                            "Sent 100ms input keepalive over unreliable DataChannel"
+                        );
+                    }
+                }
+            }
+        }
+
+        input_state
+            .unreliable_pump_running
+            .store(false, Ordering::Release);
+    }));
+}
+
+fn spawn_reliable_button_watchdog(
+    runtime: Arc<dyn Runtime>,
+    slot: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
+    input_state: Arc<InputChannelState>,
+    incoming_tx: mpsc::Sender<WireMessage>,
+) {
+    if input_state
+        .reliable_watchdog_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    runtime.clone().spawn(Box::pin(async move {
+        let mut tick = runtime.interval(Duration::from_millis(20));
+
+        loop {
+            tick.tick().await;
+            if slot.lock().is_none() {
+                break;
+            }
+            let now = runtime.now();
+            let expired = {
+                let mut guard = input_state.button_guard.lock();
+                guard.release_expired(now)
+            };
+            for (button, held_ms) in expired {
+                input_state
+                    .auto_released_buttons
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    session_id = "input",
+                    event = "mouse_button_auto_release",
+                    button = ?button,
+                    timeout_ms = 200,
+                    held_ms,
+                    "Safety net: auto-released mouse button after 200 ms without Up"
+                );
+                let _ = incoming_tx
+                    .send(WireMessage::Input(InputEvent::MouseButton {
+                        button,
+                        state: ButtonState::Released,
+                    }))
+                    .await;
+            }
+        }
+
+        input_state
+            .reliable_watchdog_running
+            .store(false, Ordering::Release);
+    }));
+}
+
 fn spawn_dc_poll_loop(
     runtime: Arc<dyn Runtime>,
     dc: Arc<dyn DataChannel>,
     slot: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
+    input_state: Arc<InputChannelState>,
     incoming_tx: mpsc::Sender<WireMessage>,
 ) {
+    let rt_pump = Arc::clone(&runtime);
     runtime.spawn(Box::pin(async move {
         let label = dc.label().await.unwrap_or_default();
         while let Some(ev) = dc.poll().await {
             match ev {
                 DataChannelEvent::OnOpen => {
-                    tracing::info!(
-                        session_id = "webrtc",
-                        event = "datachannel_open",
-                        label = %label,
-                        "WebRTC DataChannel open"
-                    );
                     *slot.lock() = Some(Arc::clone(&dc));
+                    if label == DC_INPUT_UNRELIABLE {
+                        tracing::info!(
+                            session_id = "input",
+                            event = "input_channel_ready",
+                            channel = DC_INPUT_UNRELIABLE,
+                            policy = "unordered,max_retransmits=0",
+                            events = "MouseMove,MouseWheel,InputHeartbeat",
+                            coalesce_ms = 16,
+                            heartbeat_ms = 100,
+                            "WebRTC unreliable input DataChannel open"
+                        );
+                        spawn_unreliable_pump(
+                            Arc::clone(&rt_pump),
+                            Arc::clone(&slot),
+                            Arc::clone(&input_state),
+                        );
+                    } else {
+                        tracing::info!(
+                            session_id = "input",
+                            event = "input_channel_ready",
+                            channel = DC_INPUT_RELIABLE,
+                            policy = "ordered,reliable",
+                            events = "MouseButton,KeyEvent,Control",
+                            button_hold_timeout_ms = 200,
+                            "WebRTC reliable input DataChannel open"
+                        );
+                        spawn_reliable_button_watchdog(
+                            Arc::clone(&rt_pump),
+                            Arc::clone(&slot),
+                            Arc::clone(&input_state),
+                            incoming_tx.clone(),
+                        );
+                    }
                 }
                 DataChannelEvent::OnMessage(msg) => {
                     if let Ok(wire) = decode_message(&msg.data) {
-                        let _ = incoming_tx.try_send(wire);
+                        if let Some((button, state)) = extract_mouse_button(&wire) {
+                            let now = rt_pump.now();
+                            let held = {
+                                let mut guard = input_state.button_guard.lock();
+                                guard.on_button(button, state, now);
+                                guard.held_buttons()
+                            };
+                            tracing::debug!(
+                                session_id = "input",
+                                event = "mouse_button_rx",
+                                channel = %label,
+                                button = ?button,
+                                state = ?state,
+                                held_buttons = ?held,
+                                "Processed incoming MouseButton event"
+                            );
+                        }
+
+                        if label == DC_INPUT_UNRELIABLE {
+                            let rx_total = input_state
+                                .unreliable_rx_packets
+                                .fetch_add(1, Ordering::Relaxed)
+                                + 1;
+                            if let WireMessage::InputHeartbeat { seq } = wire {
+                                let (hb_rx, estimated_lost) =
+                                    input_state.loss_tracker.lock().record_seq(seq);
+                                input_state
+                                    .unreliable_heartbeat_rx
+                                    .store(hb_rx, Ordering::Relaxed);
+                                input_state
+                                    .unreliable_heartbeat_lost
+                                    .store(estimated_lost, Ordering::Relaxed);
+                                tracing::debug!(
+                                    session_id = "input",
+                                    event = "input_packet_rx",
+                                    channel = DC_INPUT_UNRELIABLE,
+                                    kind = "InputHeartbeat",
+                                    seq,
+                                    hb_rx,
+                                    estimated_lost,
+                                    rx_total,
+                                    "Received unreliable input heartbeat"
+                                );
+                                continue;
+                            }
+                            tracing::debug!(
+                                session_id = "input",
+                                event = "input_packet_rx",
+                                channel = DC_INPUT_UNRELIABLE,
+                                kind = wire_message_kind_label(&wire),
+                                rx_total,
+                                "Received unreliable input event"
+                            );
+                            let _ = incoming_tx.try_send(wire);
+                        } else {
+                            let rx_total = input_state
+                                .reliable_rx_packets
+                                .fetch_add(1, Ordering::Relaxed)
+                                + 1;
+                            tracing::debug!(
+                                session_id = "input",
+                                event = "input_packet_rx",
+                                channel = DC_INPUT_RELIABLE,
+                                kind = wire_message_kind_label(&wire),
+                                rx_total,
+                                "Received reliable input/control event"
+                            );
+                            // Never drop reliable events (clicks/keys/MouseButton::Up) under queue pressure.
+                            let _ = incoming_tx.send(wire).await;
+                        }
                     }
                 }
                 DataChannelEvent::OnClose => {
@@ -169,6 +525,25 @@ fn spawn_dc_poll_loop(
                         "WebRTC DataChannel closed"
                     );
                     *slot.lock() = None;
+                    if label == DC_INPUT_UNRELIABLE {
+                        input_state
+                            .unreliable_pump_running
+                            .store(false, Ordering::Release);
+                    } else if label == DC_INPUT_RELIABLE {
+                        input_state
+                            .reliable_watchdog_running
+                            .store(false, Ordering::Release);
+                        let orphaned = input_state.button_guard.lock().clear_all();
+                        for button in orphaned {
+                            let _ = incoming_tx
+                                .send(WireMessage::Input(InputEvent::MouseButton {
+                                    button,
+                                    state: ButtonState::Released,
+                                }))
+                                .await;
+                        }
+                    }
+                    log_input_channel_stats("datachannel_close", input_state.snapshot());
                     break;
                 }
                 _ => {}
@@ -257,6 +632,7 @@ impl PeerConnectionEventHandler for PeerEvents {
             Arc::clone(&self.runtime),
             dc,
             slot,
+            Arc::clone(&self.input_state),
             self.incoming_tx.clone(),
         );
     }
@@ -345,6 +721,7 @@ pub struct WebRtcTransport {
     pc: Arc<dyn PeerConnection>,
     dc_unreliable: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
     dc_reliable: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
+    input_state: Arc<InputChannelState>,
     ice_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<RTCIceCandidateInit>>,
     state_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<RTCPeerConnectionState>>,
     gather_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<RTCIceGatheringState>>,
@@ -415,6 +792,7 @@ impl WebRtcTransport {
 
         let dc_unreliable = Arc::new(Mutex::new(None));
         let dc_reliable = Arc::new(Mutex::new(None));
+        let input_state = Arc::new(InputChannelState::default());
         let remote_video_track = Arc::new(Mutex::new(None));
         let video_queue = LatestQueue::new(2);
         let video_notify = Arc::new(Notify::new());
@@ -431,6 +809,7 @@ impl WebRtcTransport {
             gather_tx,
             dc_unreliable: Arc::clone(&dc_unreliable),
             dc_reliable: Arc::clone(&dc_reliable),
+            input_state: Arc::clone(&input_state),
             incoming_tx: incoming_tx.clone(),
             remote_video_track: Arc::clone(&remote_video_track),
             video_queue: Arc::clone(&video_queue),
@@ -468,6 +847,7 @@ impl WebRtcTransport {
             pc,
             dc_unreliable,
             dc_reliable,
+            input_state,
             ice_rx: tokio::sync::Mutex::new(ice_rx),
             state_rx: tokio::sync::Mutex::new(state_rx),
             gather_rx: tokio::sync::Mutex::new(gather_rx),
@@ -582,6 +962,7 @@ impl WebRtcTransport {
             Arc::clone(&self.runtime),
             unrel,
             Arc::clone(&self.dc_unreliable),
+            Arc::clone(&self.input_state),
             self.incoming_tx.clone(),
         );
 
@@ -601,6 +982,7 @@ impl WebRtcTransport {
             Arc::clone(&self.runtime),
             rel,
             Arc::clone(&self.dc_reliable),
+            Arc::clone(&self.input_state),
             self.incoming_tx.clone(),
         );
 
@@ -1246,7 +1628,55 @@ impl WebRtcTransport {
         self.rtt_ms.store(rtt_ms, Ordering::Relaxed);
     }
 
+    pub fn input_channel_stats(&self) -> InputChannelStats {
+        self.input_state.snapshot()
+    }
+
+    async fn flush_move_on_unreliable(
+        &self,
+        pos: Option<(u16, u16)>,
+        kind: &'static str,
+    ) -> Result<(), NetworkError> {
+        let Some((x_norm, y_norm)) = pos else {
+            return Ok(());
+        };
+        let unrel_dc_opt = self.dc_unreliable.lock().clone();
+        if let Some(unrel_dc) = unrel_dc_opt {
+            let move_msg = WireMessage::Input(InputEvent::MouseMove { x_norm, y_norm });
+            let payload = encode_message(&move_msg)?;
+            if unrel_dc
+                .send(BytesMut::from(payload.as_slice()))
+                .await
+                .is_ok()
+            {
+                let tx_total = self
+                    .input_state
+                    .unreliable_tx_packets
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                tracing::debug!(
+                    session_id = "input",
+                    event = "input_packet_tx",
+                    channel = DC_INPUT_UNRELIABLE,
+                    kind,
+                    tx_total,
+                    "Flushed coalesced MouseMove over unreliable DataChannel"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub async fn close(&self) -> Result<(), NetworkError> {
+        *self.dc_unreliable.lock() = None;
+        *self.dc_reliable.lock() = None;
+        self.input_state
+            .unreliable_pump_running
+            .store(false, Ordering::Release);
+        self.input_state
+            .reliable_watchdog_running
+            .store(false, Ordering::Release);
+        log_input_channel_stats("transport_close", self.input_channel_stats());
         flush_ice_noise_warnings("webrtc");
         self.pc
             .close()
@@ -1292,24 +1722,117 @@ fn parse_sdp_candidate_summary(
 
 impl SessionTransport for WebRtcTransport {
     async fn send_control(&self, msg: &WireMessage) -> Result<(), NetworkError> {
-        let is_unreliable_move = matches!(msg, WireMessage::Input(InputEvent::MouseMove { .. }));
-        let dc_opt = if is_unreliable_move {
-            self.dc_unreliable.lock().clone()
+        let now = self.runtime.now();
+        let button_event = extract_mouse_button(msg);
+
+        // Flush any buffered MouseMove BEFORE any MouseButton (Down or Up) so click/release lands accurately.
+        if button_event.is_some() {
+            let pending = {
+                let mut coalescer = self.input_state.coalescer.lock();
+                coalescer.force_flush(now)
+            };
+            self.flush_move_on_unreliable(pending, "MouseMovePreButtonFlush")
+                .await?;
+        }
+
+        let outbound_msg = if let WireMessage::Input(InputEvent::MouseMove { x_norm, y_norm }) = msg
+        {
+            let flushed = {
+                let mut coalescer = self.input_state.coalescer.lock();
+                let res = coalescer.push(*x_norm, *y_norm, now);
+                self.input_state
+                    .unreliable_coalesced_moves
+                    .store(coalescer.coalesced_count(), Ordering::Relaxed);
+                res
+            };
+            let Some((fx, fy)) = flushed else {
+                tracing::debug!(
+                    session_id = "input",
+                    event = "input_mouse_move_coalesced",
+                    channel = DC_INPUT_UNRELIABLE,
+                    coalesced_total = self
+                        .input_state
+                        .unreliable_coalesced_moves
+                        .load(Ordering::Relaxed),
+                    "Buffered MouseMove into 16 ms coalescing window"
+                );
+                return Ok(());
+            };
+            WireMessage::Input(InputEvent::MouseMove {
+                x_norm: fx,
+                y_norm: fy,
+            })
         } else {
-            self.dc_reliable.lock().clone()
+            msg.clone()
+        };
+
+        let channel = classify_wire_message_channel(&outbound_msg);
+        let dc_opt = match channel {
+            InputChannelKind::Unreliable => self.dc_unreliable.lock().clone(),
+            InputChannelKind::Reliable => self.dc_reliable.lock().clone(),
         };
 
         let Some(dc) = dc_opt else {
-            if is_unreliable_move {
+            if channel == InputChannelKind::Unreliable {
+                self.input_state
+                    .unreliable_tx_dropped_not_ready
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
             return Err(NetworkError::Closed);
         };
 
-        let payload = encode_message(msg)?;
+        let payload = encode_message(&outbound_msg)?;
         dc.send(BytesMut::from(payload.as_slice()))
             .await
-            .map_err(|e| NetworkError::WebRtc(format!("DataChannel send failed: {e}")))
+            .map_err(|e| NetworkError::WebRtc(format!("DataChannel send failed: {e}")))?;
+
+        let tx_total = match channel {
+            InputChannelKind::Unreliable => {
+                if matches!(outbound_msg, WireMessage::InputHeartbeat { .. }) {
+                    self.input_state
+                        .unreliable_heartbeat_tx
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                self.input_state
+                    .unreliable_tx_packets
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1
+            }
+            InputChannelKind::Reliable => {
+                self.input_state
+                    .reliable_tx_packets
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1
+            }
+        };
+        tracing::debug!(
+            session_id = "input",
+            event = "input_packet_tx",
+            channel = channel.label(),
+            kind = wire_message_kind_label(&outbound_msg),
+            tx_total,
+            "Sent input/control message over WebRTC DataChannel"
+        );
+
+        // Flush any buffered MouseMove AFTER MouseButton::Released and reset the 16 ms cooldown
+        // so post-release pointer movement transmits immediately without delay.
+        if let Some((button, ButtonState::Released)) = button_event {
+            tracing::debug!(
+                session_id = "input",
+                event = "mouse_button_release_tx",
+                channel = channel.label(),
+                button = ?button,
+                "Sent MouseButton::Up over reliable DataChannel"
+            );
+            let post_pending = {
+                let mut coalescer = self.input_state.coalescer.lock();
+                coalescer.flush_and_reset_after_release()
+            };
+            self.flush_move_on_unreliable(post_pending, "MouseMovePostReleaseFlush")
+                .await?;
+        }
+        Ok(())
     }
 
     fn stats(&self) -> TransportStats {

@@ -1,1080 +1,119 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use fastdesk_capture::{DxgiCapturer, ScreenCapturer};
-use fastdesk_codec::{EncodedFrame, OpenH264Encoder, VideoConfig, VideoEncoder};
-use fastdesk_core::{
-    init_tracing, process_working_set_mb, AppConfig, DeviceIdentity, HeartbeatTracker, LatestQueue,
-    LocalRuntimeConfig, PairingChallenge, PairingVerifyResult,
-};
-use fastdesk_input::{InputInjector, Win32InputInjector};
+use fastdesk_core::{init_tracing, AppConfig, LocalRuntimeConfig};
+use fastdesk_host::ui_glue::wire_host_ui;
+use fastdesk_host::{run_host_server, run_host_webrtc, run_smoke_capture, WebRtcHostArgs};
 use fastdesk_network::{
-    build_room_ws_url, clamp_video_bitrate_bps, enumerate_network_interfaces,
-    log_startup_network_interfaces, probe_nat_mapping, select_ice_bind_addrs, IncomingPacket,
-    LanUdpTransport, LocalSignalingServer, NetworkInterfaceInfo, SessionTransport, SignalingClient,
-    WebRtcTransport, MAX_UDP_DATAGRAM_BYTES,
+    clamp_video_bitrate_bps, enumerate_network_interfaces, log_startup_network_interfaces,
+    probe_nat_mapping,
 };
-use fastdesk_protocol::{SignalingMessage, WireMessage};
-use tokio::sync::Notify;
-
-struct ActiveSession {
-    peer: SocketAddr,
-    session_id: u64,
-    stop: Arc<AtomicBool>,
-    keyframe_requested: Arc<AtomicBool>,
-    notify_send: Arc<Notify>,
-    capture_thread: Option<std::thread::JoinHandle<()>>,
-    sender_task: tokio::task::JoinHandle<()>,
-    heartbeat: HeartbeatTracker,
-    frames_sent: Arc<AtomicU64>,
-    bytes_sent: Arc<AtomicU64>,
-    dropped_frames: Arc<AtomicU64>,
-}
-
-impl ActiveSession {
-    async fn shutdown(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.notify_send.notify_waiters();
-        if let Some(handle) = self.capture_thread.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = handle.join();
-            })
-            .await;
-        }
-        self.sender_task.abort();
-        let _ = self.sender_task.await;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_capture_encode_thread(
-    session_id: u64,
-    video_cfg: VideoConfig,
-    synthetic: bool,
-    stop: Arc<AtomicBool>,
-    keyframe_requested: Arc<AtomicBool>,
-    queue: Arc<LatestQueue<EncodedFrame>>,
-    notify_send: Arc<Notify>,
-    dropped_frames: Arc<AtomicU64>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut capturer = if synthetic {
-            None
-        } else {
-            match DxgiCapturer::new(video_cfg.width, video_cfg.height) {
-                Ok(c) => Some(c),
-                Err(err) => {
-                    tracing::error!(
-                        session_id,
-                        event = "capture_init_failed",
-                        error = %err,
-                        "Failed to initialize DXGI capturer (pass --synthetic for headless pattern)"
-                    );
-                    return;
-                }
-            }
-        };
-
-        let mut encoder = match OpenH264Encoder::new(video_cfg) {
-            Ok(e) => e,
-            Err(err) => {
-                tracing::error!(
-                    session_id,
-                    event = "encoder_init_failed",
-                    error = %err,
-                    "Failed to initialize OpenH264 encoder"
-                );
-                return;
-            }
-        };
-
-        let frame_interval = Duration::from_secs_f64(1.0 / f64::from(video_cfg.fps));
-        let mut last_bgra = vec![0u8; (video_cfg.width * video_cfg.height * 4) as usize];
-        let mut has_first_frame = false;
-        let stride = video_cfg.width * 4;
-        let start = Instant::now();
-        let mut synth_idx = 0u64;
-
-        while !stop.load(Ordering::Relaxed) {
-            let tick = Instant::now();
-
-            let mut updated = false;
-            if let Some(cap) = capturer.as_mut() {
-                match cap.capture_next(16) {
-                    Ok(Some(frame)) => {
-                        last_bgra.copy_from_slice(&frame.data);
-                        has_first_frame = true;
-                        updated = true;
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            session_id,
-                            event = "capture_error",
-                            error = %err,
-                            "DXGI capture frame error"
-                        );
-                    }
-                }
-            } else {
-                let c = ((synth_idx * 9) & 0xFF) as u8;
-                let row_end = (stride as usize * 120).min(last_bgra.len());
-                for (i, px) in last_bgra[..row_end].chunks_exact_mut(4).enumerate() {
-                    px[0] = c;
-                    px[1] = ((i.wrapping_add(synth_idx as usize * 3)) & 0xFF) as u8;
-                    px[2] = 64;
-                    px[3] = 255;
-                }
-                synth_idx = synth_idx.wrapping_add(1);
-                has_first_frame = true;
-                updated = true;
-            }
-
-            let kf_req = keyframe_requested.swap(false, Ordering::Relaxed);
-            if kf_req {
-                encoder.force_keyframe();
-            }
-
-            if has_first_frame && (updated || kf_req) {
-                let ts_us = start.elapsed().as_micros() as u64;
-                match encoder.encode_bgra(&last_bgra, stride, ts_us) {
-                    Ok(encoded) => {
-                        if queue.push_latest(encoded) {
-                            dropped_frames.fetch_add(1, Ordering::Relaxed);
-                        }
-                        notify_send.notify_one();
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            session_id,
-                            event = "encode_error",
-                            error = %err,
-                            "OpenH264 encode failed"
-                        );
-                    }
-                }
-            }
-
-            let elapsed = tick.elapsed();
-            if elapsed < frame_interval {
-                std::thread::sleep(frame_interval - elapsed);
-            }
-        }
-
-        tracing::info!(
-            session_id,
-            event = "capture_thread_stopped",
-            "Host capture/encode thread exited cleanly"
-        );
-    })
-}
-
-fn run_smoke_capture(target_frames: u32, synthetic: bool) -> Result<()> {
-    let config = AppConfig::default();
-    let video_cfg = VideoConfig {
-        width: config.target_width,
-        height: config.target_height,
-        fps: config.target_fps,
-        bitrate_bps: 3_000_000,
-    };
-
-    let mut capturer = if synthetic {
-        None
-    } else {
-        Some(DxgiCapturer::new(video_cfg.width, video_cfg.height)?)
-    };
-    let mut encoder = OpenH264Encoder::new(video_cfg)?;
-
-    let frame_interval = Duration::from_secs_f64(1.0 / f64::from(video_cfg.fps));
-    let mut last_bgra = vec![0u8; (video_cfg.width * video_cfg.height * 4) as usize];
-    let stride = video_cfg.width * 4;
-    let mut captured_updates = 0u32;
-    let mut total_bytes = 0usize;
-    let mut sum_capture_ms = 0.0f64;
-    let mut sum_encode_ms = 0.0f64;
-
-    let bench_start = Instant::now();
-    for idx in 0..target_frames {
-        let tick_start = Instant::now();
-
-        let cap_start = Instant::now();
-        if let Some(cap) = capturer.as_mut() {
-            if let Some(frame) = cap.capture_next(16)? {
-                last_bgra.copy_from_slice(&frame.data);
-                captured_updates += 1;
-            }
-        } else {
-            let v = (idx % 255) as u8;
-            last_bgra[..stride as usize * 8].fill(v);
-        }
-        let capture_ms = cap_start.elapsed().as_secs_f64() * 1000.0;
-
-        let enc_start = Instant::now();
-        let timestamp_us = bench_start.elapsed().as_micros() as u64;
-        let encoded = encoder.encode_bgra(&last_bgra, stride, timestamp_us)?;
-        let encode_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
-
-        total_bytes += encoded.data.len();
-        sum_capture_ms += capture_ms;
-        sum_encode_ms += encode_ms;
-
-        if idx == 0 || (idx + 1) % 30 == 0 {
-            tracing::info!(
-                session_id = "smoke",
-                event = "smoke_frame",
-                frame = idx + 1,
-                capture_ms = format!("{capture_ms:.2}"),
-                encode_ms = format!("{encode_ms:.2}"),
-                encoded_bytes = encoded.data.len(),
-                is_keyframe = encoded.is_keyframe,
-                "Smoke capture/encode sample"
-            );
-        }
-
-        let elapsed = tick_start.elapsed();
-        if elapsed < frame_interval {
-            std::thread::sleep(frame_interval - elapsed);
-        }
-    }
-
-    let total_s = bench_start.elapsed().as_secs_f64();
-    let avg_capture_ms = sum_capture_ms / f64::from(target_frames);
-    let avg_encode_ms = sum_encode_ms / f64::from(target_frames);
-
-    tracing::info!(
-        session_id = "smoke",
-        event = "smoke_summary",
-        frames = target_frames,
-        dxgi_updates = captured_updates,
-        elapsed_s = format!("{total_s:.2}"),
-        avg_capture_ms = format!("{avg_capture_ms:.2}"),
-        avg_encode_ms = format!("{avg_encode_ms:.2}"),
-        total_encoded_bytes = total_bytes,
-        "Smoke capture/encode completed"
-    );
-
-    Ok(())
-}
-
-async fn run_host_server(
-    bind_addr: SocketAddr,
-    bitrate_bps: u32,
-    enable_input: bool,
-    synthetic: bool,
-) -> Result<()> {
-    let config = AppConfig {
-        host_bind: bind_addr,
-        ..AppConfig::default()
-    };
-    let transport = Arc::new(LanUdpTransport::bind(config.host_bind, None).await?);
-    let mut injector = Win32InputInjector::new(enable_input);
-    let mut seen_seqs = [0u32; 16];
-    let mut seen_cursor = 0usize;
-
-    if enable_input {
-        tracing::warn!(
-            session_id = "none",
-            event = "input_injection_enabled",
-            "WARNING: --enable-input is ON. Remote client can inject mouse/keyboard via SendInput. Press Ctrl+C in this window or Disconnect to stop."
-        );
-    } else {
-        tracing::info!(
-            session_id = "none",
-            event = "input_injection_disabled",
-            "Input injection is OFF by default (safe for 1-machine loopback). Pass --enable-input to enable."
-        );
-    }
-
-    tracing::info!(
-        session_id = "none",
-        event = "host_listening",
-        bind = %config.host_bind,
-        target = format!(
-            "{}x{}@{}",
-            config.target_width, config.target_height, config.target_fps
-        ),
-        "FastDesk Host idle and listening for UDP clients; press Ctrl+C to exit"
-    );
-
-    let mut recv_buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES + 256];
-    let mut active: Option<ActiveSession> = None;
-    let mut next_session_id = 1u64;
-    let mut timeout_tick = tokio::time::interval(Duration::from_secs(1));
-    let mut metrics_tick = tokio::time::interval(Duration::from_secs(30));
-    metrics_tick.tick().await;
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!(session_id = "none", event = "host_shutdown", "Ctrl+C received");
-                break;
-            }
-            _ = metrics_tick.tick() => {
-                if let Some(sess) = &active {
-                    let frames = sess.frames_sent.swap(0, Ordering::Relaxed);
-                    let bytes = sess.bytes_sent.swap(0, Ordering::Relaxed);
-                    let dropped = sess.dropped_frames.swap(0, Ordering::Relaxed);
-                    let fps = (frames as f64 / 30.0).round() as u32;
-                    let bitrate_kbps = ((bytes as f64 * 8.0) / 30_000.0).round() as u32;
-                    let ram_mb = process_working_set_mb();
-                    tracing::info!(
-                        session_id = sess.session_id,
-                        event = "session_metrics",
-                        fps,
-                        rtt_ms = 0,
-                        bitrate_kbps,
-                        dropped_frames = dropped,
-                        ram_mb = format!("{ram_mb:.1}"),
-                        "Host 30s session metrics"
-                    );
-                }
-            }
-            _ = timeout_tick.tick() => {
-                if let Some(sess) = &active {
-                    if sess.heartbeat.is_timed_out() {
-                        tracing::warn!(
-                            session_id = sess.session_id,
-                            event = "session_timeout",
-                            peer = %sess.peer,
-                            "Client heartbeat timed out; returning host to idle"
-                        );
-                        if let Some(old) = active.take() {
-                            let _ = injector.release_all();
-                            old.shutdown().await;
-                            transport.set_peer(None).await;
-                        }
-                    }
-                }
-            }
-            recv_res = transport.recv_from(&mut recv_buf) => {
-                let (from, pkt) = match recv_res {
-                    Ok(v) => v,
-                    Err(err) => {
-                        tracing::warn!(session_id = "none", event = "udp_recv_error", error = %err, "UDP recv error");
-                        continue;
-                    }
-                };
-
-                let Some(IncomingPacket::Control(msg)) = pkt else {
-                    continue;
-                };
-
-                match msg {
-                    WireMessage::Hello { width, height, fps, .. } => {
-                        if let Some(old) = active.take() {
-                            old.shutdown().await;
-                        }
-
-                        let session_id = next_session_id;
-                        next_session_id = next_session_id.wrapping_add(1);
-                        transport.set_peer(Some(from)).await;
-
-                        if let Err(err) = transport
-                            .send_control_to(
-                                from,
-                                &WireMessage::HelloAck {
-                                    accepted: true,
-                                    session_id,
-                                },
-                            )
-                            .await
-                        {
-                            tracing::warn!(session_id, event = "hello_ack_failed", error = %err, "Failed to send HelloAck");
-                            continue;
-                        }
-
-                        let video_cfg = VideoConfig {
-                            width: config.target_width,
-                            height: config.target_height,
-                            fps: config.target_fps,
-                            bitrate_bps,
-                        };
-                        let stop = Arc::new(AtomicBool::new(false));
-                        let keyframe_requested = Arc::new(AtomicBool::new(true));
-                        let queue = LatestQueue::<EncodedFrame>::new(2);
-                        let notify_send = Arc::new(Notify::new());
-                        let frames_sent = Arc::new(AtomicU64::new(0));
-                        let bytes_sent = Arc::new(AtomicU64::new(0));
-                        let dropped_frames = Arc::new(AtomicU64::new(0));
-
-                        let capture_thread = spawn_capture_encode_thread(
-                            session_id,
-                            video_cfg,
-                            synthetic,
-                            Arc::clone(&stop),
-                            Arc::clone(&keyframe_requested),
-                            Arc::clone(&queue),
-                            Arc::clone(&notify_send),
-                            Arc::clone(&dropped_frames),
-                        );
-
-                        let tx_transport = Arc::clone(&transport);
-                        let stop_send = Arc::clone(&stop);
-                        let notify_rx = Arc::clone(&notify_send);
-                        let frames_cnt = Arc::clone(&frames_sent);
-                        let bytes_cnt = Arc::clone(&bytes_sent);
-                        let sender_task = tokio::spawn(async move {
-                            while !stop_send.load(Ordering::Relaxed) {
-                                notify_rx.notified().await;
-                                while let Some(frame) = queue.pop() {
-                                    let len = frame.data.len() as u64;
-                                    if let Err(err) = tx_transport
-                                        .send_video_frame(
-                                            frame.frame_id,
-                                            frame.timestamp_us,
-                                            frame.is_keyframe,
-                                            &frame.data,
-                                        )
-                                        .await
-                                    {
-                                        tracing::warn!(
-                                            session_id,
-                                            event = "send_video_error",
-                                            error = %err,
-                                            "Failed sending video frame"
-                                        );
-                                        return;
-                                    }
-                                    frames_cnt.fetch_add(1, Ordering::Relaxed);
-                                    bytes_cnt.fetch_add(len, Ordering::Relaxed);
-                                }
-                            }
-                        });
-
-                        tracing::info!(
-                            session_id,
-                            event = "session_started",
-                            peer = %from,
-                            requested = format!("{width}x{height}@{fps}"),
-                            "Client connected; started 720p30 stream"
-                        );
-
-                        active = Some(ActiveSession {
-                            peer: from,
-                            session_id,
-                            stop,
-                            keyframe_requested,
-                            notify_send,
-                            capture_thread: Some(capture_thread),
-                            sender_task,
-                            heartbeat: HeartbeatTracker::new(Duration::from_secs(6)),
-                            frames_sent,
-                            bytes_sent,
-                            dropped_frames,
-                        });
-                    }
-                    WireMessage::Ping { timestamp_us } => {
-                        if let Some(sess) = active.as_mut().filter(|s| s.peer == from) {
-                            sess.heartbeat.mark_rx();
-                            let _ = transport
-                                .send_control_to(from, &WireMessage::Pong { timestamp_us })
-                                .await;
-                        }
-                    }
-                    WireMessage::RequestKeyframe => {
-                        if let Some(sess) = active.as_mut().filter(|s| s.peer == from) {
-                            sess.heartbeat.mark_rx();
-                            sess.keyframe_requested.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    WireMessage::Input(ev) => {
-                        if let Some(sess) = active.as_mut().filter(|s| s.peer == from) {
-                            sess.heartbeat.mark_rx();
-                            if let Err(err) = injector.inject(&ev) {
-                                tracing::debug!(
-                                    session_id = sess.session_id,
-                                    event = "input_inject_error",
-                                    error = %err,
-                                    "SendInput failed"
-                                );
-                            }
-                        }
-                    }
-                    WireMessage::ReliableInput { seq, event } => {
-                        if let Some(sess) = active.as_mut().filter(|s| s.peer == from) {
-                            sess.heartbeat.mark_rx();
-                            let _ = transport
-                                .send_control_to(from, &WireMessage::InputAck { seq })
-                                .await;
-                            if !seen_seqs.contains(&seq) {
-                                seen_seqs[seen_cursor] = seq;
-                                seen_cursor = (seen_cursor + 1) % seen_seqs.len();
-                                if let Err(err) = injector.inject(&event) {
-                                    tracing::debug!(
-                                        session_id = sess.session_id,
-                                        event = "reliable_input_inject_error",
-                                        error = %err,
-                                        "SendInput failed"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    WireMessage::Disconnect if active.as_ref().is_some_and(|s| s.peer == from) => {
-                        if let Some(old) = active.take() {
-                            tracing::info!(
-                                session_id = old.session_id,
-                                event = "client_disconnected",
-                                peer = %from,
-                                "Client disconnected; releasing held keys and returning to idle"
-                            );
-                            let _ = injector.release_all();
-                            old.shutdown().await;
-                            transport.set_peer(None).await;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    if let Some(old) = active.take() {
-        let _ = injector.release_all();
-        old.shutdown().await;
-    }
-    Ok(())
-}
-
-struct WebRtcHostArgs {
-    room: String,
-    fixed_code: Option<String>,
-    local_signal_addr: Option<SocketAddr>,
-    signaling_url_override: Option<String>,
-    bitrate_bps: u32,
-    force_relay: bool,
-    stun_only: bool,
-    enable_input: bool,
-    synthetic: bool,
-    interfaces: Vec<NetworkInterfaceInfo>,
-}
-
-fn verify_fixed_code_ct(expected: &str, candidate: &str) -> bool {
-    let a = expected.trim().as_bytes();
-    let b = candidate.trim().as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
-    let mut runtime_cfg = LocalRuntimeConfig::load(None)?;
-    if args.stun_only {
-        runtime_cfg.disable_turn();
-        tracing::info!(
-            session_id = "ice_diag",
-            event = "ice_stun_only_enabled",
-            "--stun-only enabled; ignoring all TURN servers"
-        );
-    }
-    let mut local_relay = None;
-    let mut loopback_only = false;
-
-    let signaling_base = if let Some(bind_addr) = args.local_signal_addr {
-        let srv = LocalSignalingServer::bind(bind_addr).await?;
-        let base = srv.ws_base_url();
-        if bind_addr.ip().is_loopback() {
-            loopback_only = true;
-        }
-        tracing::info!(
-            session_id = "signaling",
-            event = "local_signaling_started",
-            addr = %srv.local_addr(),
-            "Local WebSocket signaling relay started"
-        );
-        local_relay = Some(srv);
-        base
-    } else if let Some(url) = args.signaling_url_override.clone() {
-        if url.contains("127.0.0.1") || url.contains("localhost") {
-            loopback_only = true;
-        }
-        url
-    } else {
-        if runtime_cfg.signaling_url.trim().is_empty() {
-            anyhow::bail!(
-                "No signaling URL configured. Pass --local-signal 127.0.0.1:9001, --signaling-url <url>, or configure config.local.toml"
-            );
-        }
-        runtime_cfg.signaling_url.clone()
-    };
-    let udp_addrs = select_ice_bind_addrs(&args.interfaces, loopback_only);
-    tracing::info!(
-        session_id = "ice_diag",
-        event = "ice_bind_addrs",
-        count = udp_addrs.len(),
-        addrs = ?udp_addrs,
-        "Selected Host ICE UDP bind addresses"
-    );
-
-    if args.enable_input {
-        tracing::warn!(
-            session_id = "none",
-            event = "input_injection_enabled",
-            "WARNING: --enable-input is ON. Remote client can inject mouse/keyboard via SendInput."
-        );
-    } else {
-        tracing::info!(
-            session_id = "none",
-            event = "input_injection_disabled",
-            "Input injection is OFF by default. Pass --enable-input to enable."
-        );
-    }
-
-    let _keep_relay_alive = &local_relay;
-    let host_identity = DeviceIdentity::generate();
-    let mut injector = Win32InputInjector::new(args.enable_input);
-    let mut seen_seqs = [0u32; 16];
-    let mut seen_cursor = 0usize;
-    let mut next_session_id = 1u64;
-
-    loop {
-        let mut challenge = PairingChallenge::generate(Instant::now());
-        if let Some(code) = &args.fixed_code {
-            println!(
-                "FastDesk Host (WebRTC) ready | room='{}' | pairing=CLI_CODE | bitrate={} kbps",
-                args.room,
-                args.bitrate_bps / 1000
-            );
-            let _ = code;
-        } else {
-            println!(
-                "FastDesk Host (WebRTC) ready | room='{}' | pairing_code={} | bitrate={} kbps",
-                args.room,
-                challenge.display_code(),
-                args.bitrate_bps / 1000
-            );
-        }
-
-        let ws_url = build_room_ws_url(&signaling_base, &args.room, "host");
-        let mut signaling = tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!(session_id = "none", event = "host_shutdown", "Ctrl+C received");
-                break;
-            }
-            res = SignalingClient::connect(&ws_url) => match res {
-                Ok(s) => s,
-                Err(err) => {
-                    tracing::warn!(session_id = "signaling", event = "signaling_retry", error = %err, "Signaling connect failed; retrying in 2s");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-            }
-        };
-
-        signaling
-            .send(&SignalingMessage::RegisterHost {
-                host_id: host_identity.device_id(),
-                host_pubkey_hex: host_identity.public_key_hex(),
-            })
-            .await?;
-
-        let mut fixed_attempts_left = 5u8;
-        let challenge_created = Instant::now();
-        let client_pubkey = loop {
-            let msg = tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    return Ok(());
-                }
-                res = signaling.recv() => match res {
-                    Ok(Some(m)) => m,
-                    Ok(None) => break String::new(),
-                    Err(err) => {
-                        tracing::warn!(session_id = "signaling", event = "signaling_recv_err", error = %err, "Signaling stream error");
-                        break String::new();
-                    }
-                }
-            };
-
-            if let SignalingMessage::PairRequest {
-                client_pubkey_hex,
-                pairing_code,
-                ..
-            } = msg
-            {
-                let accepted = if let Some(expected) = &args.fixed_code {
-                    if challenge_created.elapsed() > Duration::from_secs(120) {
-                        let _ = signaling
-                            .send(&SignalingMessage::PairResult {
-                                accepted: false,
-                                reason: "Pairing code expired (120s TTL)".into(),
-                                issued_token: String::new(),
-                                host_pubkey_hex: String::new(),
-                            })
-                            .await;
-                        break String::new();
-                    } else if verify_fixed_code_ct(expected, &pairing_code) {
-                        true
-                    } else {
-                        fixed_attempts_left = fixed_attempts_left.saturating_sub(1);
-                        let locked = fixed_attempts_left == 0;
-                        let _ = signaling
-                            .send(&SignalingMessage::PairResult {
-                                accepted: false,
-                                reason: if locked {
-                                    "Locked after 5 failed pairing attempts".into()
-                                } else {
-                                    format!("Invalid pairing code ({fixed_attempts_left} attempts left)")
-                                },
-                                issued_token: String::new(),
-                                host_pubkey_hex: String::new(),
-                            })
-                            .await;
-                        if locked {
-                            break String::new();
-                        }
-                        false
-                    }
-                } else {
-                    match challenge.verify(&pairing_code, Instant::now()) {
-                        PairingVerifyResult::Accepted => true,
-                        PairingVerifyResult::InvalidCode { attempts_left } => {
-                            let _ = signaling
-                                .send(&SignalingMessage::PairResult {
-                                    accepted: false,
-                                    reason: format!(
-                                        "Invalid pairing code ({attempts_left} attempts left)"
-                                    ),
-                                    issued_token: String::new(),
-                                    host_pubkey_hex: String::new(),
-                                })
-                                .await;
-                            false
-                        }
-                        PairingVerifyResult::Expired => {
-                            let _ = signaling
-                                .send(&SignalingMessage::PairResult {
-                                    accepted: false,
-                                    reason: "Pairing code expired".into(),
-                                    issued_token: String::new(),
-                                    host_pubkey_hex: String::new(),
-                                })
-                                .await;
-                            break String::new();
-                        }
-                        PairingVerifyResult::Locked => {
-                            let _ = signaling
-                                .send(&SignalingMessage::PairResult {
-                                    accepted: false,
-                                    reason: "Pairing locked".into(),
-                                    issued_token: String::new(),
-                                    host_pubkey_hex: String::new(),
-                                })
-                                .await;
-                            break String::new();
-                        }
-                    }
-                };
-
-                if accepted {
-                    signaling
-                        .send(&SignalingMessage::PairResult {
-                            accepted: true,
-                            reason: String::new(),
-                            issued_token: "task4-session".into(),
-                            host_pubkey_hex: host_identity.public_key_hex(),
-                        })
-                        .await?;
-                    break client_pubkey_hex;
-                }
-            }
-        };
-
-        if client_pubkey.is_empty() {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            continue;
-        }
-
-        let transport = Arc::new(
-            WebRtcTransport::new(&runtime_cfg, args.force_relay, udp_addrs.clone()).await?,
-        );
-        let video_sender = transport.attach_h264_video_track().await?;
-
-        let route = match transport
-            .establish_as_offerer(
-                &mut signaling,
-                &host_identity,
-                &client_pubkey,
-                Duration::from_secs(30),
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::warn!(session_id = "webrtc", event = "webrtc_handshake_failed", error = %err, "WebRTC handshake failed");
-                let _ = transport.close().await;
-                continue;
-            }
-        };
-
-        let dc_deadline = Instant::now() + Duration::from_secs(3);
-        while !transport.input_channels_ready() && Instant::now() < dc_deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        let session_id = next_session_id;
-        next_session_id = next_session_id.wrapping_add(1);
-        let config = AppConfig::default();
-        let video_cfg = VideoConfig {
-            width: config.target_width,
-            height: config.target_height,
-            fps: config.target_fps,
-            bitrate_bps: args.bitrate_bps,
-        };
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let keyframe_requested = video_sender.keyframe_requested_handle();
-        keyframe_requested.store(true, Ordering::Release);
-        let queue = LatestQueue::<EncodedFrame>::new(2);
-        let notify_send = Arc::new(Notify::new());
-        let frames_sent = Arc::new(AtomicU64::new(0));
-        let bytes_sent = Arc::new(AtomicU64::new(0));
-        let dropped_frames = Arc::new(AtomicU64::new(0));
-
-        let capture_thread = spawn_capture_encode_thread(
-            session_id,
-            video_cfg,
-            args.synthetic,
-            Arc::clone(&stop),
-            Arc::clone(&keyframe_requested),
-            Arc::clone(&queue),
-            Arc::clone(&notify_send),
-            Arc::clone(&dropped_frames),
-        );
-
-        let sender_task = {
-            let stop_send = Arc::clone(&stop);
-            let notify_rx = Arc::clone(&notify_send);
-            let queue_send = Arc::clone(&queue);
-            let frames_cnt = Arc::clone(&frames_sent);
-            let bytes_cnt = Arc::clone(&bytes_sent);
-            let vs = Arc::clone(&video_sender);
-            let frame_dur = Duration::from_millis((1000 / u64::from(video_cfg.fps.max(1))).max(1));
-            tokio::spawn(async move {
-                while !stop_send.load(Ordering::Relaxed) {
-                    tokio::select! {
-                        _ = notify_rx.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-                    }
-                    while let Some(frame) = queue_send.pop() {
-                        match vs
-                            .send_h264_frame(
-                                &frame.data,
-                                frame.is_keyframe,
-                                frame_dur,
-                                Instant::now(),
-                            )
-                            .await
-                        {
-                            Ok(nbytes) => {
-                                frames_cnt.fetch_add(1, Ordering::Relaxed);
-                                bytes_cnt.fetch_add(nbytes as u64, Ordering::Relaxed);
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    session_id,
-                                    event = "webrtc_send_video_error",
-                                    error = %err,
-                                    "Failed sending RTP video frame"
-                                );
-                                return;
-                            }
-                        }
-                    }
-                }
-            })
-        };
-
-        tracing::info!(
-            session_id,
-            event = "webrtc_session_started",
-            route = %route.display_summary(),
-            bitrate_kbps = args.bitrate_bps / 1000,
-            "WebRTC Host streaming H.264 720p30"
-        );
-
-        let mut heartbeat = HeartbeatTracker::new(Duration::from_secs(6));
-        let mut timeout_tick = tokio::time::interval(Duration::from_secs(1));
-        let mut metrics_tick = tokio::time::interval(Duration::from_secs(30));
-        metrics_tick.tick().await;
-        let mut exit_app = false;
-
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    tracing::info!(session_id, event = "host_shutdown", "Ctrl+C received");
-                    let _ = transport.send_control(&WireMessage::Disconnect).await;
-                    exit_app = true;
-                    break;
-                }
-                _ = metrics_tick.tick() => {
-                    let frames = frames_sent.swap(0, Ordering::Relaxed);
-                    let bytes = bytes_sent.swap(0, Ordering::Relaxed);
-                    let dropped = dropped_frames.swap(0, Ordering::Relaxed);
-                    let fps = (frames as f64 / 30.0).round() as u32;
-                    let bitrate_kbps = ((bytes as f64 * 8.0) / 30_000.0).round() as u32;
-                    let ram_mb = process_working_set_mb();
-                    tracing::info!(
-                        session_id,
-                        event = "session_metrics",
-                        fps,
-                        rtt_ms = 0,
-                        bitrate_kbps,
-                        dropped_frames = dropped,
-                        pli_requests = video_sender.pli_received_count(),
-                        ram_mb = format!("{ram_mb:.1}"),
-                        "WebRTC Host 30s session metrics"
-                    );
-                }
-                _ = timeout_tick.tick() => {
-                    if heartbeat.is_timed_out() {
-                        tracing::warn!(
-                            session_id,
-                            event = "session_timeout",
-                            "WebRTC Client heartbeat timed out; returning host to idle"
-                        );
-                        break;
-                    }
-                }
-                maybe_msg = transport.recv_control() => {
-                    let Some(msg) = maybe_msg else {
-                        tracing::info!(session_id, event = "datachannel_closed", "WebRTC DataChannel closed");
-                        break;
-                    };
-                    match msg {
-                        WireMessage::Ping { timestamp_us } => {
-                            heartbeat.mark_rx();
-                            let _ = transport.send_control(&WireMessage::Pong { timestamp_us }).await;
-                        }
-                        WireMessage::RequestKeyframe => {
-                            heartbeat.mark_rx();
-                            video_sender.request_keyframe();
-                        }
-                        WireMessage::Input(ev) => {
-                            heartbeat.mark_rx();
-                            if let Err(err) = injector.inject(&ev) {
-                                tracing::debug!(session_id, event = "input_inject_error", error = %err, "SendInput failed");
-                            }
-                        }
-                        WireMessage::ReliableInput { seq, event } => {
-                            heartbeat.mark_rx();
-                            let _ = transport.send_control(&WireMessage::InputAck { seq }).await;
-                            if !seen_seqs.contains(&seq) {
-                                seen_seqs[seen_cursor] = seq;
-                                seen_cursor = (seen_cursor + 1) % seen_seqs.len();
-                                if let Err(err) = injector.inject(&event) {
-                                    tracing::debug!(session_id, event = "reliable_input_inject_error", error = %err, "SendInput failed");
-                                }
-                            }
-                        }
-                        WireMessage::Disconnect => {
-                            tracing::info!(session_id, event = "client_disconnected", "Client disconnected gracefully");
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        let _ = injector.release_all();
-        stop.store(true, Ordering::Relaxed);
-        notify_send.notify_waiters();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = capture_thread.join();
-        })
-        .await;
-        sender_task.abort();
-        let _ = sender_task.await;
-        let _ = transport.close().await;
-
-        if exit_app {
-            break;
-        }
-    }
-
-    Ok(())
-}
+use fastdesk_ui::MainWindow;
+use slint::ComponentHandle;
 
 fn cli_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn run_host_gui(interfaces: Vec<fastdesk_network::NetworkInterfaceInfo>) -> Result<()> {
+    let window = MainWindow::new()?;
+    window.set_active_page("host".into());
+    window.set_can_go_home(false);
+    window.set_status_code("idle".into());
+    window.set_status_label("Chưa kết nối".into());
+
+    let active_host = wire_host_ui(&window, interfaces, None, false, false);
+    window.run()?;
+
+    if let Some(running) = active_host.lock().take() {
+        running.shutdown();
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
     init_tracing("fastdesk-host");
     let ifaces = enumerate_network_interfaces();
     log_startup_network_interfaces("fastdesk-host", &ifaces);
 
     let args: Vec<String> = std::env::args().collect();
-    let nat_probe = args.iter().any(|a| a == "--nat-probe");
-    if nat_probe {
-        let cfg = LocalRuntimeConfig::load(None).unwrap_or_default();
-        if let Err(err) = probe_nat_mapping(&cfg.stun_urls) {
-            tracing::warn!(session_id = "ice_diag", event = "nat_probe_failed", error = %err, "NAT probe failed");
-            eprintln!("NAT probe failed: {err}");
-        }
-        if !args.iter().any(|a| a == "--webrtc") {
-            return Ok(());
-        }
+    if args.len() <= 1 {
+        return run_host_gui(ifaces);
     }
-    let synthetic = args
-        .iter()
-        .any(|a| a == "--smoke-synthetic" || a == "--synthetic");
-    if args
-        .iter()
-        .any(|a| a == "--smoke-capture" || a == "--smoke-synthetic")
-    {
-        let flag = if args.iter().any(|a| a == "--smoke-synthetic") {
-            "--smoke-synthetic"
-        } else {
-            "--smoke-capture"
-        };
-        let frames = cli_value(&args, flag)
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+
+    rt.block_on(async move {
+        let nat_probe = args.iter().any(|a| a == "--nat-probe");
+        if nat_probe {
+            let cfg = LocalRuntimeConfig::load(None).unwrap_or_default();
+            if let Err(err) = probe_nat_mapping(&cfg.stun_urls) {
+                tracing::warn!(session_id = "ice_diag", event = "nat_probe_failed", error = %err, "NAT probe failed");
+                eprintln!("NAT probe failed: {err}");
+            }
+            if !args.iter().any(|a| a == "--webrtc") {
+                return Ok(());
+            }
+        }
+
+        let synthetic = args
+            .iter()
+            .any(|a| a == "--smoke-synthetic" || a == "--synthetic");
+        if args
+            .iter()
+            .any(|a| a == "--smoke-capture" || a == "--smoke-synthetic")
+        {
+            let flag = if args.iter().any(|a| a == "--smoke-synthetic") {
+                "--smoke-synthetic"
+            } else {
+                "--smoke-capture"
+            };
+            let frames = cli_value(&args, flag)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(150);
+            return tokio::task::spawn_blocking(move || run_smoke_capture(frames, synthetic)).await?;
+        }
+
+        let enable_input = args.iter().any(|a| a == "--enable-input");
+        let bitrate_bps = cli_value(&args, "--bitrate-kbps")
             .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(150);
-        return tokio::task::spawn_blocking(move || run_smoke_capture(frames, synthetic)).await?;
-    }
+            .map(|kbps| clamp_video_bitrate_bps(kbps.saturating_mul(1000)))
+            .unwrap_or(3_000_000);
 
-    let enable_input = args.iter().any(|a| a == "--enable-input");
-    let bitrate_bps = cli_value(&args, "--bitrate-kbps")
-        .and_then(|v| v.parse::<u32>().ok())
-        .map(|kbps| clamp_video_bitrate_bps(kbps.saturating_mul(1000)))
-        .unwrap_or(3_000_000);
+        if args.iter().any(|a| a == "--webrtc") {
+            let room = cli_value(&args, "--room").unwrap_or_else(|| "fastdesk-task4".to_string());
+            let fixed_code = cli_value(&args, "--code");
+            let local_signal_addr =
+                cli_value(&args, "--local-signal").and_then(|v| v.parse::<SocketAddr>().ok());
+            let signaling_url_override = cli_value(&args, "--signaling-url");
+            let force_relay = args.iter().any(|a| a == "--force-relay");
+            let stun_only = args.iter().any(|a| a == "--stun-only");
+            return run_host_webrtc(WebRtcHostArgs {
+                room,
+                fixed_code,
+                local_signal_addr,
+                signaling_url_override,
+                bitrate_bps,
+                force_relay,
+                stun_only,
+                enable_input,
+                synthetic,
+                interfaces: ifaces,
+                stop: None,
+                stop_notify: None,
+                enable_input_flag: None,
+                event_tx: None,
+            })
+            .await;
+        }
 
-    if args.iter().any(|a| a == "--webrtc") {
-        let room = cli_value(&args, "--room").unwrap_or_else(|| "fastdesk-task4".to_string());
-        let fixed_code = cli_value(&args, "--code");
-        let local_signal_addr =
-            cli_value(&args, "--local-signal").and_then(|v| v.parse::<SocketAddr>().ok());
-        let signaling_url_override = cli_value(&args, "--signaling-url");
-        let force_relay = args.iter().any(|a| a == "--force-relay");
-        let stun_only = args.iter().any(|a| a == "--stun-only");
-        return run_host_webrtc(WebRtcHostArgs {
-            room,
-            fixed_code,
-            local_signal_addr,
-            signaling_url_override,
-            bitrate_bps,
-            force_relay,
-            stun_only,
-            enable_input,
-            synthetic,
-            interfaces: ifaces,
-        })
-        .await;
-    }
+        let bind_addr = cli_value(&args, "--bind")
+            .and_then(|v| v.parse::<SocketAddr>().ok())
+            .unwrap_or_else(|| AppConfig::default().host_bind);
 
-    let bind_addr = cli_value(&args, "--bind")
-        .and_then(|v| v.parse::<SocketAddr>().ok())
-        .unwrap_or_else(|| AppConfig::default().host_bind);
-
-    run_host_server(bind_addr, bitrate_bps, enable_input, synthetic).await
+        run_host_server(bind_addr, bitrate_bps, enable_input, synthetic).await
+    })
 }

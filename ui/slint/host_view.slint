@@ -1,0 +1,255 @@
+import { Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { Theme } from "../themes/dark.slint";
+
+export component HostView inherits Rectangle {
+    in-out property <string> room-id: "";
+    in-out property <string> pairing-code: "";
+    in-out property <int> bitrate-index: 1; // 0=1500, 1=3000, 2=5000, 3=8000
+    in-out property <bool> allow-control: false;
+    in property <bool> host-running: false;
+    in property <bool> can-go-home: true;
+    in property <string> copied-hint: "";
+    in property <string> status-code: "idle";
+    in property <string> status-label: "Chưa kết nối";
+    in property <string> error-message: "";
+    in property <string> host-metrics-text: "";
+
+    callback back-clicked();
+    callback regenerate-clicked();
+    callback copy-code-clicked(string);
+    callback allow-control-toggled(bool);
+    callback start-host-clicked(string, string, int, bool);
+    callback stop-host-clicked();
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 16px;
+
+        VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 520px;
+                    background: Theme.surface;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    VerticalLayout {
+                        padding: 28px;
+                        spacing: 16px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                if root.can-go-home: Button {
+                                    text: "← Trang chủ";
+                                    enabled: !root.host-running;
+                                    clicked => {
+                                        root.back-clicked();
+                                    }
+                                }
+                                Text {
+                                    text: "Làm Host";
+                                    color: Theme.text-primary;
+                                    font-size: 22px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Rectangle {
+                                height: 26px;
+                                border-radius: 13px;
+                                background: root.status-code == "connected" ? Theme.status-connected
+                                    : root.status-code == "connecting" ? Theme.status-connecting
+                                    : root.status-code == "error" ? Theme.status-error
+                                    : Theme.status-idle;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text {
+                                        text: root.status-label;
+                                        color: #0D1117;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Room ID";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.room-id;
+                                    enabled: !root.host-running;
+                                }
+                                Button {
+                                    text: "Tạo mới";
+                                    enabled: !root.host-running;
+                                    clicked => {
+                                        root.regenerate-clicked();
+                                    }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "Mã 6 số";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                }
+                                if root.copied-hint != "": Text {
+                                    text: root.copied-hint;
+                                    color: Theme.status-connected;
+                                    font-size: 12px;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.pairing-code;
+                                    enabled: !root.host-running;
+                                }
+                                Button {
+                                    text: "Sao chép";
+                                    clicked => {
+                                        root.copy-code-clicked(root.pairing-code);
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 16px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text {
+                                    text: "Bitrate video (kbps)";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                }
+                                ComboBox {
+                                    model: ["1500 kbps", "3000 kbps", "5000 kbps", "8000 kbps"];
+                                    current-index <=> root.bitrate-index;
+                                    enabled: !root.host-running;
+                                }
+                            }
+                        }
+
+                        CheckBox {
+                            text: "Cho phép điều khiển (chuột & bàn phím)";
+                            checked <=> root.allow-control;
+                            toggled => {
+                                root.allow-control-toggled(self.checked);
+                            }
+                        }
+
+                        if root.error-message != "": Rectangle {
+                            background: #2D1519;
+                            border-color: Theme.status-error;
+                            border-width: 1px;
+                            border-radius: 8px;
+                            HorizontalLayout {
+                                padding: 10px;
+                                Text {
+                                    text: root.error-message;
+                                    color: #FCA5A5;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.host-metrics-text != "": Text {
+                            text: root.host-metrics-text;
+                            color: Theme.accent;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        if !root.host-running: Button {
+                            text: "Bắt đầu chờ kết nối";
+                            primary: true;
+                            height: 42px;
+                            clicked => {
+                                root.start-host-clicked(
+                                    root.room-id,
+                                    root.pairing-code,
+                                    root.bitrate-index,
+                                    root.allow-control
+                                );
+                            }
+                        }
+
+                        if root.host-running: Button {
+                            text: "Dừng Host";
+                            height: 42px;
+                            clicked => {
+                                root.stop-host-clicked();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom unified status bar
+        Rectangle {
+            height: 40px;
+            border-radius: 8px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 10px;
+                alignment: start;
+
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    y: (parent.height - self.height) / 2;
+                    background: root.status-code == "connected" ? Theme.status-connected
+                        : root.status-code == "connecting" ? Theme.status-connecting
+                        : root.status-code == "error" ? Theme.status-error
+                        : Theme.status-idle;
+                }
+
+                Text {
+                    text: root.error-message != "" ? root.error-message : root.status-label;
+                    color: root.status-code == "error" ? #FCA5A5 : Theme.text-primary;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

@@ -82,6 +82,15 @@ pub enum WireMessage {
     InputAck {
         seq: u32,
     },
+    /// Client-requested target encode bitrate (kbps) sent over reliable DataChannel.
+    SetBitrate {
+        bitrate_kbps: u32,
+    },
+    /// Periodic 100ms keepalive sent over `input-unreliable` to prevent NAT timeouts
+    /// and measure unreliable packet loss via `seq` gaps.
+    InputHeartbeat {
+        seq: u32,
+    },
 }
 
 /// Serializes a `WireMessage` into `out` without allocating if capacity suffices.
@@ -204,6 +213,8 @@ mod tests {
                 },
             },
             WireMessage::InputAck { seq: 99 },
+            WireMessage::SetBitrate { bitrate_kbps: 5000 },
+            WireMessage::InputHeartbeat { seq: 42 },
         ];
 
         let mut scratch = Vec::with_capacity(64);

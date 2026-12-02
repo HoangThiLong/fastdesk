@@ -20,8 +20,8 @@ pub use packetizer::{PacketHeader, MAX_UDP_DATAGRAM_BYTES};
 pub use reassembler::{FrameReassembler, ReassembleStatus};
 pub use signaling::{build_room_ws_url, LocalSignalingServer, SignalingClient};
 pub use webrtc_peer::{
-    sign_sdp_fingerprints, verify_sdp_fingerprints, WebRtcTransport, DC_INPUT_RELIABLE,
-    DC_INPUT_UNRELIABLE,
+    sign_sdp_fingerprints, verify_sdp_fingerprints, InputChannelStats, WebRtcTransport,
+    DC_INPUT_RELIABLE, DC_INPUT_UNRELIABLE,
 };
 pub use webrtc_video::{
     clamp_video_bitrate_bps, H264RtpFrameAssembler, H264SamplePreparer, H264VideoSender,

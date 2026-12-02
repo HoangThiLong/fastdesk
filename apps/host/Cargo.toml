@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "fastdesk_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fastdesk-host"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = { workspace = true }
 fastdesk-capture = { path = "../../crates/fastdesk-capture" }
@@ -12,5 +20,8 @@ fastdesk-core = { path = "../../crates/fastdesk-core" }
 fastdesk-input = { path = "../../crates/fastdesk-input" }
 fastdesk-network = { path = "../../crates/fastdesk-network" }
 fastdesk-protocol = { path = "../../crates/fastdesk-protocol" }
+fastdesk-ui = { path = "../../crates/fastdesk-ui" }
+parking_lot = { workspace = true }
+slint = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

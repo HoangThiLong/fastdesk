@@ -1,0 +1,262 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use fastdesk_network::{clamp_video_bitrate_bps, NetworkInterfaceInfo};
+use fastdesk_ui::{
+    bitrate_kbps_from_index, copy_to_clipboard, format_ui_error, index_from_bitrate_kbps,
+    MainWindow,
+};
+use parking_lot::Mutex;
+use slint::{ComponentHandle, Weak};
+use tokio::sync::{mpsc, Notify};
+
+use crate::{
+    generate_pairing_code, generate_room_id, run_host_webrtc, HostUiEvent, WebRtcHostArgs,
+};
+
+/// Owns the running Host background thread and cancellation signals.
+pub struct HostSessionHandle {
+    stop: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+    enable_input: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HostSessionHandle {
+    pub fn set_allow_control(&self, allowed: bool) {
+        self.enable_input.store(allowed, Ordering::Relaxed);
+    }
+
+    pub fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.stop_notify.notify_waiters();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Wires the Slint `HostView` callbacks on `window` to `run_host_webrtc`.
+pub fn wire_host_ui(
+    window: &MainWindow,
+    interfaces: Vec<NetworkInterfaceInfo>,
+    signaling_url_override: Option<String>,
+    force_relay: bool,
+    stun_only: bool,
+) -> Arc<Mutex<Option<HostSessionHandle>>> {
+    let active_host: Arc<Mutex<Option<HostSessionHandle>>> = Arc::new(Mutex::new(None));
+
+    window.set_host_room_id(generate_room_id().into());
+    window.set_host_pairing_code(generate_pairing_code().into());
+    window.set_host_bitrate_index(index_from_bitrate_kbps(3000));
+    window.set_host_allow_control(false);
+
+    let weak_regen = window.as_weak();
+    window.on_host_regenerate_requested(move || {
+        if let Some(win) = weak_regen.upgrade() {
+            win.set_host_room_id(generate_room_id().into());
+            win.set_host_pairing_code(generate_pairing_code().into());
+            win.set_host_copied_hint("".into());
+            win.set_error_message("".into());
+        }
+    });
+
+    let weak_copy = window.as_weak();
+    window.on_host_copy_code_requested(move |code_text| {
+        if let Some(win) = weak_copy.upgrade() {
+            match copy_to_clipboard(code_text.as_str()) {
+                Ok(()) => {
+                    win.set_host_copied_hint("Đã sao chép!".into());
+                }
+                Err(err) => {
+                    win.set_host_copied_hint("".into());
+                    win.set_error_message(format_ui_error(&err).into());
+                }
+            }
+        }
+    });
+
+    let host_toggle = Arc::clone(&active_host);
+    window.on_host_allow_control_toggled(move |allowed| {
+        if let Some(sess) = host_toggle.lock().as_ref() {
+            sess.set_allow_control(allowed);
+        }
+    });
+
+    let weak_start = window.as_weak();
+    let host_start = Arc::clone(&active_host);
+    window.on_host_start_requested(move |room_text, code_text, bitrate_idx, allow_control| {
+        let Some(win) = weak_start.upgrade() else {
+            return;
+        };
+        let room = room_text.trim().to_string();
+        let code = code_text.trim().to_string();
+        if room.is_empty() {
+            let msg = format_ui_error("Vui lòng nhập Room ID (vd: fd-f4n58h)");
+            win.set_status_code("error".into());
+            win.set_status_label(msg.as_str().into());
+            win.set_error_message(msg.into());
+            return;
+        }
+        if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+            let msg = format_ui_error("Mã ghép cặp phải gồm 6 chữ số");
+            win.set_status_code("error".into());
+            win.set_status_label(msg.as_str().into());
+            win.set_error_message(msg.into());
+            return;
+        }
+
+        if let Some(old) = host_start.lock().take() {
+            old.shutdown();
+        }
+
+        let bitrate_kbps = bitrate_kbps_from_index(bitrate_idx);
+        let bitrate_bps = clamp_video_bitrate_bps(bitrate_kbps.saturating_mul(1000));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+        let enable_input_flag = Arc::new(AtomicBool::new(allow_control));
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+
+        win.set_host_running(true);
+        win.set_host_metrics_text("".into());
+        win.set_error_message("".into());
+        win.set_status_code("connecting".into());
+        win.set_status_label("Đang kết nối...".into());
+
+        let stop_bg = Arc::clone(&stop);
+        let notify_bg = Arc::clone(&stop_notify);
+        let input_bg = Arc::clone(&enable_input_flag);
+        let ifaces_bg = interfaces.clone();
+        let sig_bg = signaling_url_override.clone();
+        let weak_events: Weak<MainWindow> = weak_start.clone();
+
+        let thread = std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = format_ui_error(&format!("Tokio runtime error: {err}"));
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = weak_events.upgrade() {
+                            win.set_host_running(false);
+                            win.set_status_code("error".into());
+                            win.set_status_label(msg.as_str().into());
+                            win.set_error_message(msg.into());
+                        }
+                    });
+                    return;
+                }
+            };
+
+            rt.block_on(async move {
+                let weak_ui = weak_events.clone();
+                let ui_pump = tokio::spawn(async move {
+                    while let Some(ev) = ev_rx.recv().await {
+                        let w = weak_ui.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(win) = w.upgrade() else {
+                                return;
+                            };
+                            match ev {
+                                HostUiEvent::WaitingForClient | HostUiEvent::Connecting => {
+                                    win.set_status_code("connecting".into());
+                                    win.set_status_label("Đang kết nối...".into());
+                                }
+                                HostUiEvent::Connected { route_label } => {
+                                    win.set_status_code("connected".into());
+                                    win.set_status_label(route_label.into());
+                                    win.set_error_message("".into());
+                                }
+                                HostUiEvent::Metrics(m) => {
+                                    let txt = format!(
+                                        "session_metrics (30s): FPS {} · Bitrate {} kbps · Dropped {} · RAM {:.1} MB",
+                                        m.fps, m.bitrate_kbps, m.dropped_frames, m.ram_mb
+                                    );
+                                    win.set_host_metrics_text(txt.into());
+                                }
+                                HostUiEvent::Stopped => {
+                                    win.set_host_running(false);
+                                    win.set_status_code("idle".into());
+                                    win.set_status_label("Chưa kết nối".into());
+                                }
+                                HostUiEvent::Error(reason) => {
+                                    let formatted = format_ui_error(&reason);
+                                    win.set_status_code("error".into());
+                                    win.set_status_label(formatted.as_str().into());
+                                    win.set_error_message(formatted.into());
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let res = run_host_webrtc(WebRtcHostArgs {
+                    room,
+                    fixed_code: Some(code),
+                    local_signal_addr: None,
+                    signaling_url_override: sig_bg,
+                    bitrate_bps,
+                    force_relay,
+                    stun_only,
+                    enable_input: allow_control,
+                    synthetic: false,
+                    interfaces: ifaces_bg,
+                    stop: Some(stop_bg),
+                    stop_notify: Some(notify_bg),
+                    enable_input_flag: Some(input_bg),
+                    event_tx: Some(ev_tx),
+                })
+                .await;
+
+                if let Err(err) = res {
+                    let formatted = format_ui_error(&err.to_string());
+                    let w = weak_events.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = w.upgrade() {
+                            win.set_host_running(false);
+                            win.set_status_code("error".into());
+                            win.set_status_label(formatted.as_str().into());
+                            win.set_error_message(formatted.into());
+                        }
+                    });
+                } else {
+                    let w = weak_events.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = w.upgrade() {
+                            win.set_host_running(false);
+                        }
+                    });
+                }
+
+                let _ = ui_pump.await;
+            });
+        });
+
+        *host_start.lock() = Some(HostSessionHandle {
+            stop,
+            stop_notify,
+            enable_input: enable_input_flag,
+            thread: Some(thread),
+        });
+    });
+
+    let weak_stop = window.as_weak();
+    let host_stop = Arc::clone(&active_host);
+    window.on_host_stop_requested(move || {
+        if let Some(old) = host_stop.lock().take() {
+            old.shutdown();
+        }
+        if let Some(win) = weak_stop.upgrade() {
+            win.set_host_running(false);
+            win.set_host_metrics_text("".into());
+            win.set_status_code("idle".into());
+            win.set_status_label("Chưa kết nối".into());
+            win.set_error_message("".into());
+        }
+    });
+
+    active_host
+}

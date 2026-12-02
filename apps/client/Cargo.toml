@@ -9,6 +9,7 @@ anyhow = { workspace = true }
 crossbeam-channel = { workspace = true }
 fastdesk-codec = { path = "../../crates/fastdesk-codec" }
 fastdesk-core = { path = "../../crates/fastdesk-core" }
+fastdesk-host = { path = "../host" }
 fastdesk-input = { path = "../../crates/fastdesk-input" }
 fastdesk-network = { path = "../../crates/fastdesk-network" }
 fastdesk-protocol = { path = "../../crates/fastdesk-protocol" }

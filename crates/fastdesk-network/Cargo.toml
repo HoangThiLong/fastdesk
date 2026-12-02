@@ -8,6 +8,7 @@ license.workspace = true
 async-trait = { workspace = true }
 bytes = { workspace = true }
 fastdesk-core = { path = "../fastdesk-core" }
+fastdesk-input = { path = "../fastdesk-input" }
 fastdesk-protocol = { path = "../fastdesk-protocol" }
 futures-util = "0.3"
 hex = { workspace = true }

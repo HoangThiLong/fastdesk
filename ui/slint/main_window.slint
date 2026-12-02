@@ -1,52 +1,167 @@
 import { Theme } from "../themes/dark.slint";
-import { ConnectView } from "connect_view.slint";
+import { HomeView } from "home_view.slint";
+import { HostView } from "host_view.slint";
+import { ClientView } from "client_view.slint";
 import { StreamView } from "stream_view.slint";
 
 export component MainWindow inherits Window {
     title: "FastDesk";
     preferred-width: 1024px;
     preferred-height: 640px;
-    min-width: 640px;
-    min-height: 420px;
+    min-width: 720px;
+    min-height: 480px;
     background: Theme.bg;
 
-    in-out property <string> host-address: "127.0.0.1:9000";
-    in-out property <string> status-label: "Disconnected";
+    // Navigation page: "home" | "host" | "client" | "stream"
+    in-out property <string> active-page: "home";
+    in-out property <bool> can-go-home: true;
+
+    // Shared realtime status
+    in-out property <string> status-code: "idle";
+    in-out property <string> status-label: "Chưa kết nối";
     in-out property <string> error-message: "";
-    in-out property <bool> in-stream-view: false;
     in-out property <bool> is-connecting: false;
+
+    // Host mode fields
+    in-out property <string> host-room-id: "";
+    in-out property <string> host-pairing-code: "";
+    in-out property <int> host-bitrate-index: 1;
+    in-out property <bool> host-allow-control: false;
+    in-out property <bool> host-running: false;
+    in-out property <string> host-copied-hint: "";
+    in-out property <string> host-metrics-text: "";
+
+    // Client mode fields
+    in-out property <string> room-id: "";
+    in-out property <string> pairing-code: "";
+    in-out property <string> host-address: "127.0.0.1:9000";
+    in-out property <bool> lan-fallback: false;
+
+    // StreamView fields
+    in-out property <string> route-label: "Direct P2P";
     in-out property <int> fps: 0;
     in-out property <int> latency-ms: 0;
+    in-out property <int> metrics-fps: 0;
+    in-out property <int> metrics-bitrate-kbps: 0;
+    in-out property <int> metrics-rtt-ms: 0;
+    in-out property <int> metrics-dropped: 0;
+    in-out property <string> metrics-ram-text: "0.0 MB";
+    in-out property <bool> has-metrics-snapshot: false;
+    in-out property <bool> remote-control-enabled: false;
     in-out property <image> video-frame;
     in-out property <bool> has-frame: false;
 
-    callback connect-requested(string);
+    // Callbacks
+    callback navigate-home();
+    callback navigate-host();
+    callback navigate-client();
+
+    callback host-regenerate-requested();
+    callback host-copy-code-requested(string);
+    callback host-allow-control-toggled(bool);
+    callback host-start-requested(string, string, int, bool);
+    callback host-stop-requested();
+
+    callback connect-webrtc-requested(string, string);
+    callback connect-lan-requested(string);
+    callback toggle-control-requested();
     callback disconnect-requested();
     callback pointer-moved(float, float, float, float);
     callback pointer-button(int, bool, float, float, float, float);
     callback pointer-scrolled(float, float);
     callback key-input(string, bool);
 
-    if !root.in-stream-view: ConnectView {
+    if root.active-page == "home": HomeView {
         width: 100%;
         height: 100%;
-        host-address <=> root.host-address;
+        status-code: root.status-code;
         status-label: root.status-label;
         error-message: root.error-message;
-        is-connecting: root.is-connecting;
-        connect-clicked(addr) => {
-            root.connect-requested(addr);
+        host-selected => {
+            root.navigate-host();
+        }
+        client-selected => {
+            root.navigate-client();
         }
     }
 
-    if root.in-stream-view: StreamView {
+    if root.active-page == "host": HostView {
         width: 100%;
         height: 100%;
+        room-id <=> root.host-room-id;
+        pairing-code <=> root.host-pairing-code;
+        bitrate-index <=> root.host-bitrate-index;
+        allow-control <=> root.host-allow-control;
+        host-running: root.host-running;
+        can-go-home: root.can-go-home;
+        copied-hint: root.host-copied-hint;
+        status-code: root.status-code;
         status-label: root.status-label;
+        error-message: root.error-message;
+        host-metrics-text: root.host-metrics-text;
+        back-clicked => {
+            root.navigate-home();
+        }
+        regenerate-clicked => {
+            root.host-regenerate-requested();
+        }
+        copy-code-clicked(code) => {
+            root.host-copy-code-requested(code);
+        }
+        allow-control-toggled(checked) => {
+            root.host-allow-control-toggled(checked);
+        }
+        start-host-clicked(room, code, br-idx, allow) => {
+            root.host-start-requested(room, code, br-idx, allow);
+        }
+        stop-host-clicked => {
+            root.host-stop-requested();
+        }
+    }
+
+    if root.active-page == "client": ClientView {
+        width: 100%;
+        height: 100%;
+        room-id <=> root.room-id;
+        pairing-code <=> root.pairing-code;
+        host-address <=> root.host-address;
+        lan-fallback <=> root.lan-fallback;
+        can-go-home: root.can-go-home;
+        status-code: root.status-code;
+        status-label: root.status-label;
+        error-message: root.error-message;
+        is-connecting: root.is-connecting;
+        back-clicked => {
+            root.navigate-home();
+        }
+        connect-webrtc-clicked(room, code) => {
+            root.connect-webrtc-requested(room, code);
+        }
+        connect-lan-clicked(addr) => {
+            root.connect-lan-requested(addr);
+        }
+    }
+
+    if root.active-page == "stream": StreamView {
+        width: 100%;
+        height: 100%;
+        status-code: root.status-code;
+        status-label: root.status-label;
+        route-label: root.route-label;
         fps: root.fps;
         latency-ms: root.latency-ms;
+        metrics-fps: root.metrics-fps;
+        metrics-bitrate-kbps: root.metrics-bitrate-kbps;
+        metrics-rtt-ms: root.metrics-rtt-ms;
+        metrics-dropped: root.metrics-dropped;
+        metrics-ram-text: root.metrics-ram-text;
+        has-metrics-snapshot: root.has-metrics-snapshot;
+        remote-control-enabled: root.remote-control-enabled;
         video-frame: root.video-frame;
         has-frame: root.has-frame;
+        toggle-control-clicked => {
+            root.toggle-control-requested();
+        }
         disconnect-clicked => {
             root.disconnect-requested();
         }
