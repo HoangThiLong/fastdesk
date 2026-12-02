@@ -12,9 +12,10 @@ use fastdesk_core::{
 };
 use fastdesk_input::{InputInjector, Win32InputInjector};
 use fastdesk_network::{
-    build_room_ws_url, clamp_video_bitrate_bps, IncomingPacket, LanUdpTransport,
-    LocalSignalingServer, SessionTransport, SignalingClient, WebRtcTransport,
-    MAX_UDP_DATAGRAM_BYTES,
+    build_room_ws_url, clamp_video_bitrate_bps, enumerate_network_interfaces,
+    log_startup_network_interfaces, probe_nat_mapping, select_ice_bind_addrs, IncomingPacket,
+    LanUdpTransport, LocalSignalingServer, NetworkInterfaceInfo, SessionTransport, SignalingClient,
+    WebRtcTransport, MAX_UDP_DATAGRAM_BYTES,
 };
 use fastdesk_protocol::{SignalingMessage, WireMessage};
 use tokio::sync::Notify;
@@ -545,8 +546,10 @@ struct WebRtcHostArgs {
     signaling_url_override: Option<String>,
     bitrate_bps: u32,
     force_relay: bool,
+    stun_only: bool,
     enable_input: bool,
     synthetic: bool,
+    interfaces: Vec<NetworkInterfaceInfo>,
 }
 
 fn verify_fixed_code_ct(expected: &str, candidate: &str) -> bool {
@@ -563,15 +566,23 @@ fn verify_fixed_code_ct(expected: &str, candidate: &str) -> bool {
 }
 
 async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
-    let runtime_cfg = LocalRuntimeConfig::load(None)?;
+    let mut runtime_cfg = LocalRuntimeConfig::load(None)?;
+    if args.stun_only {
+        runtime_cfg.disable_turn();
+        tracing::info!(
+            session_id = "ice_diag",
+            event = "ice_stun_only_enabled",
+            "--stun-only enabled; ignoring all TURN servers"
+        );
+    }
     let mut local_relay = None;
-    let mut udp_addrs = vec!["0.0.0.0:0".to_string()];
+    let mut loopback_only = false;
 
     let signaling_base = if let Some(bind_addr) = args.local_signal_addr {
         let srv = LocalSignalingServer::bind(bind_addr).await?;
         let base = srv.ws_base_url();
         if bind_addr.ip().is_loopback() {
-            udp_addrs = vec!["127.0.0.1:0".to_string()];
+            loopback_only = true;
         }
         tracing::info!(
             session_id = "signaling",
@@ -583,7 +594,7 @@ async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
         base
     } else if let Some(url) = args.signaling_url_override.clone() {
         if url.contains("127.0.0.1") || url.contains("localhost") {
-            udp_addrs = vec!["127.0.0.1:0".to_string()];
+            loopback_only = true;
         }
         url
     } else {
@@ -594,6 +605,14 @@ async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
         }
         runtime_cfg.signaling_url.clone()
     };
+    let udp_addrs = select_ice_bind_addrs(&args.interfaces, loopback_only);
+    tracing::info!(
+        session_id = "ice_diag",
+        event = "ice_bind_addrs",
+        count = udp_addrs.len(),
+        addrs = ?udp_addrs,
+        "Selected Host ICE UDP bind addresses"
+    );
 
     if args.enable_input {
         tracing::warn!(
@@ -783,7 +802,7 @@ async fn run_host_webrtc(args: WebRtcHostArgs) -> Result<()> {
                 &mut signaling,
                 &host_identity,
                 &client_pubkey,
-                Duration::from_secs(20),
+                Duration::from_secs(30),
             )
             .await
         {
@@ -991,8 +1010,21 @@ fn cli_value(args: &[String], flag: &str) -> Option<String> {
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing("fastdesk-host");
+    let ifaces = enumerate_network_interfaces();
+    log_startup_network_interfaces("fastdesk-host", &ifaces);
 
     let args: Vec<String> = std::env::args().collect();
+    let nat_probe = args.iter().any(|a| a == "--nat-probe");
+    if nat_probe {
+        let cfg = LocalRuntimeConfig::load(None).unwrap_or_default();
+        if let Err(err) = probe_nat_mapping(&cfg.stun_urls) {
+            tracing::warn!(session_id = "ice_diag", event = "nat_probe_failed", error = %err, "NAT probe failed");
+            eprintln!("NAT probe failed: {err}");
+        }
+        if !args.iter().any(|a| a == "--webrtc") {
+            return Ok(());
+        }
+    }
     let synthetic = args
         .iter()
         .any(|a| a == "--smoke-synthetic" || a == "--synthetic");
@@ -1024,6 +1056,7 @@ async fn main() -> Result<()> {
             cli_value(&args, "--local-signal").and_then(|v| v.parse::<SocketAddr>().ok());
         let signaling_url_override = cli_value(&args, "--signaling-url");
         let force_relay = args.iter().any(|a| a == "--force-relay");
+        let stun_only = args.iter().any(|a| a == "--stun-only");
         return run_host_webrtc(WebRtcHostArgs {
             room,
             fixed_code,
@@ -1031,8 +1064,10 @@ async fn main() -> Result<()> {
             signaling_url_override,
             bitrate_bps,
             force_relay,
+            stun_only,
             enable_input,
             synthetic,
+            interfaces: ifaces,
         })
         .await;
     }

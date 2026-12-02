@@ -9,7 +9,12 @@ pub mod webrtc_video;
 use fastdesk_protocol::WireMessage;
 use thiserror::Error;
 
-pub use ice_info::{classify_candidate_pair, ConnectionMode, IceCandidateKind, IceRouteInfo};
+pub use ice_info::{
+    classify_candidate_pair, enumerate_network_interfaces, format_diagnostic_ip,
+    log_startup_network_interfaces, lookup_interface_for_ip, probe_nat_mapping,
+    select_ice_bind_addrs, ConnectionMode, IceCandidateKind, IceRouteInfo, NatProbeResult,
+    NetworkInterfaceInfo,
+};
 pub use lan_udp::{IncomingPacket, LanUdpTransport};
 pub use packetizer::{PacketHeader, MAX_UDP_DATAGRAM_BYTES};
 pub use reassembler::{FrameReassembler, ReassembleStatus};

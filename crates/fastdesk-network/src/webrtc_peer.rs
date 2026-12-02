@@ -1,11 +1,15 @@
 use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use fastdesk_core::{DeviceIdentity, IceTransportPolicy, LatestQueue, LocalRuntimeConfig};
+use fastdesk_core::{
+    flush_ice_noise_warnings, reset_ice_noise_counters, DeviceIdentity, IceTransportPolicy,
+    LatestQueue, LocalRuntimeConfig,
+};
 use fastdesk_protocol::{
     decode_message, encode_message, InputEvent, SignalingMessage, WireMessage,
 };
@@ -14,6 +18,9 @@ use rtc::interceptor::Slot;
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_RTX;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
+use rtc::statistics::report::RTCStatsReportEntry;
+use rtc::statistics::stats::ice_candidate_pair::RTCStatsIceCandidatePairState;
+use rtc::statistics::StatsSelector;
 use tokio::sync::{mpsc, Notify};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::media_stream::track_local::TrackLocal;
@@ -26,7 +33,10 @@ use webrtc::peer_connection::{
 };
 use webrtc::runtime::{default_runtime, Runtime};
 
-use crate::ice_info::{classify_candidate_pair, IceCandidateKind, IceRouteInfo};
+use crate::ice_info::{
+    classify_candidate_pair, enumerate_network_interfaces, format_diagnostic_ip,
+    lookup_interface_for_ip, IceCandidateKind, IceRouteInfo, NetworkInterfaceInfo,
+};
 use crate::webrtc_video::{
     build_h264_local_track, h264_mode1_codec_parameters, H264RtpFrameAssembler, H264VideoSender,
     IncomingVideoFrame, RtcpKeyframeForwarderBuilder, H264_CLOCK_RATE, H264_PAYLOAD_TYPE,
@@ -112,6 +122,7 @@ pub fn build_rtc_configuration(cfg: &LocalRuntimeConfig, force_relay: bool) -> R
 
 struct PeerEvents {
     runtime: Arc<dyn Runtime>,
+    local_interfaces: Arc<Vec<NetworkInterfaceInfo>>,
     ice_tx: mpsc::UnboundedSender<RTCIceCandidateInit>,
     state_tx: mpsc::UnboundedSender<RTCPeerConnectionState>,
     gather_tx: mpsc::UnboundedSender<RTCIceGatheringState>,
@@ -169,7 +180,35 @@ fn spawn_dc_poll_loop(
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for PeerEvents {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
-        if let Ok(init) = event.candidate.to_json() {
+        let cand = &event.candidate;
+        let kind = IceCandidateKind::from_webrtc_type(cand.typ);
+        let (addr_fmt, scope) = format_diagnostic_ip(&cand.address);
+        let iface_lookup_ip = if kind == IceCandidateKind::Host {
+            cand.address.as_str()
+        } else if !cand.related_address.is_empty() {
+            cand.related_address.as_str()
+        } else {
+            cand.address.as_str()
+        };
+        let iface = lookup_interface_for_ip(&self.local_interfaces, iface_lookup_ip);
+        let ip_family = if cand.address.contains(':') {
+            "udp6"
+        } else {
+            "udp4"
+        };
+        tracing::info!(
+            session_id = "ice_diag",
+            event = "ice_candidate_gathered",
+            kind = kind.label(),
+            ip_family,
+            scope,
+            addr = %addr_fmt,
+            port = cand.port,
+            protocol = %cand.protocol,
+            interface = %iface,
+            "Gathered local ICE candidate"
+        );
+        if let Ok(init) = cand.to_json() {
             let _ = self.ice_tx.send(init);
         }
     }
@@ -382,9 +421,11 @@ impl WebRtcTransport {
         let video_dropped_frames = Arc::new(AtomicU64::new(0));
         let video_rx_frames = Arc::new(AtomicU64::new(0));
         let pli_sent_count = Arc::new(AtomicU64::new(0));
+        let local_interfaces = Arc::new(enumerate_network_interfaces());
 
         let handler = Arc::new(PeerEvents {
             runtime: Arc::clone(&runtime),
+            local_interfaces,
             ice_tx,
             state_tx,
             gather_tx,
@@ -631,15 +672,109 @@ impl WebRtcTransport {
         Ok(())
     }
 
-    /// Adds a trickle ICE candidate received from signaling.
+    /// Adds a trickle ICE candidate received from signaling and logs redacted diagnostic info.
     pub async fn add_ice_candidate(
         &self,
         candidate: RTCIceCandidateInit,
     ) -> Result<(), NetworkError> {
+        let (kind, ip_family, scope, addr_fmt, port, proto) =
+            parse_sdp_candidate_summary(&candidate.candidate);
+        tracing::info!(
+            session_id = "ice_diag",
+            event = "ice_candidate_remote",
+            kind = %kind,
+            ip_family,
+            scope = %scope,
+            addr = %addr_fmt,
+            port = %port,
+            protocol = %proto,
+            "Added remote ICE candidate"
+        );
         self.pc
             .add_ice_candidate(candidate)
             .await
             .map_err(|e| NetworkError::WebRtc(format!("add_ice_candidate failed: {e}")))
+    }
+
+    /// Snapshots all ICE candidate pairs from `get_stats()` and logs state transitions & nominations.
+    pub async fn log_ice_candidate_pairs(
+        &self,
+        seen_pairs: &mut HashMap<String, (String, bool)>,
+        handshake_start: Instant,
+        force_periodic: bool,
+    ) {
+        let report = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
+        let mut candidates: HashMap<String, String> = HashMap::new();
+        for entry in report.iter() {
+            match entry {
+                RTCStatsReportEntry::LocalCandidate(c)
+                | RTCStatsReportEntry::RemoteCandidate(c) => {
+                    let kind = IceCandidateKind::from_webrtc_type(c.candidate_type);
+                    let raw_ip = c.address.as_deref().unwrap_or("");
+                    let (ip_fmt, _) = format_diagnostic_ip(raw_ip);
+                    candidates.insert(
+                        c.stats.id.clone(),
+                        format!("{}:{}:{}", kind.label(), ip_fmt, c.port),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let elapsed_ms = handshake_start.elapsed().as_millis() as u64;
+        for pair in report.candidate_pairs() {
+            let state_str = match pair.state {
+                RTCStatsIceCandidatePairState::Frozen => "frozen",
+                RTCStatsIceCandidatePairState::Waiting => "waiting",
+                RTCStatsIceCandidatePairState::InProgress => "in-progress",
+                RTCStatsIceCandidatePairState::Failed => "failed",
+                RTCStatsIceCandidatePairState::Succeeded => "succeeded",
+                _ => "unspecified",
+            };
+            let local_desc = candidates
+                .get(&pair.local_candidate_id)
+                .map(String::as_str)
+                .unwrap_or(&pair.local_candidate_id);
+            let remote_desc = candidates
+                .get(&pair.remote_candidate_id)
+                .map(String::as_str)
+                .unwrap_or(&pair.remote_candidate_id);
+
+            let prev = seen_pairs.get(&pair.stats.id).cloned();
+            let state_changed = prev.as_ref().map(|(s, _)| s != state_str).unwrap_or(true);
+            let newly_nominated =
+                pair.nominated && !prev.as_ref().map(|(_, n)| *n).unwrap_or(false);
+
+            if state_changed || force_periodic {
+                tracing::info!(
+                    session_id = "ice_diag",
+                    event = "ice_pair_state",
+                    elapsed_ms,
+                    pair_id = %pair.stats.id,
+                    local = %local_desc,
+                    remote = %remote_desc,
+                    state = state_str,
+                    nominated = pair.nominated,
+                    "ICE candidate pair state"
+                );
+            }
+            if newly_nominated {
+                tracing::info!(
+                    session_id = "ice_diag",
+                    event = "ice_pair_nominated",
+                    elapsed_ms,
+                    pair_id = %pair.stats.id,
+                    local = %local_desc,
+                    remote = %remote_desc,
+                    state = state_str,
+                    "ICE candidate pair nominated"
+                );
+            }
+            seen_pairs.insert(
+                pair.stats.id.clone(),
+                (state_str.to_string(), pair.nominated),
+            );
+        }
     }
 
     /// Pops the next locally gathered ICE candidate if available.
@@ -805,6 +940,10 @@ impl WebRtcTransport {
         remote_pubkey_hex: &str,
         timeout: Duration,
     ) -> Result<IceRouteInfo, NetworkError> {
+        reset_ice_noise_counters();
+        let handshake_start = Instant::now();
+        let mut seen_pairs: HashMap<String, (String, bool)> = HashMap::new();
+
         self.create_input_channels().await?;
         let (offer_sdp, dtls_sig_hex) = self.create_signed_offer(identity).await?;
         signaling
@@ -818,6 +957,8 @@ impl WebRtcTransport {
         let mut state_rx = self.state_rx.lock().await;
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
+        let mut diag_tick = tokio::time::interval(Duration::from_millis(150));
+        let mut last_periodic_log = Instant::now();
 
         let mut answer_applied = false;
         let mut connected = false;
@@ -826,7 +967,39 @@ impl WebRtcTransport {
         while !(answer_applied && connected) {
             tokio::select! {
                 _ = &mut deadline => {
-                    return Err(NetworkError::WebRtc("timed out waiting for WebRTC host connection".into()));
+                    self.log_ice_candidate_pairs(&mut seen_pairs, handshake_start, true).await;
+                    let total_pairs = seen_pairs.len();
+                    let tried_pairs = seen_pairs
+                        .values()
+                        .filter(|(s, _)| s != "frozen" && s != "waiting")
+                        .count();
+                    let failed_pairs = seen_pairs.values().filter(|(s, _)| s == "failed").count();
+                    let succeeded_pairs = seen_pairs
+                        .values()
+                        .filter(|(s, _)| s == "succeeded")
+                        .count();
+                    tracing::error!(
+                        session_id = "ice_diag",
+                        event = "ice_handshake_timeout",
+                        role = "host",
+                        elapsed_ms = handshake_start.elapsed().as_millis() as u64,
+                        total_pairs,
+                        tried_pairs,
+                        failed_pairs,
+                        succeeded_pairs,
+                        "ICE/WebRTC host handshake timed out"
+                    );
+                    flush_ice_noise_warnings("webrtc");
+                    return Err(NetworkError::WebRtc(format!(
+                        "timed out waiting for WebRTC host connection (total_pairs={total_pairs}, tried={tried_pairs}, failed={failed_pairs})"
+                    )));
+                }
+                _ = diag_tick.tick() => {
+                    let periodic = last_periodic_log.elapsed() >= Duration::from_secs(2);
+                    self.log_ice_candidate_pairs(&mut seen_pairs, handshake_start, periodic).await;
+                    if periodic {
+                        last_periodic_log = Instant::now();
+                    }
                 }
                 maybe_cand = ice_rx.recv() => {
                     if let Some(cand) = maybe_cand {
@@ -901,6 +1074,9 @@ impl WebRtcTransport {
         drop(ice_rx);
         drop(state_rx);
 
+        self.log_ice_candidate_pairs(&mut seen_pairs, handshake_start, false)
+            .await;
+        flush_ice_noise_warnings("webrtc");
         Ok(self.refresh_ice_route_info().await)
     }
 
@@ -914,6 +1090,10 @@ impl WebRtcTransport {
         offer_dtls_sig_hex: &str,
         timeout: Duration,
     ) -> Result<IceRouteInfo, NetworkError> {
+        reset_ice_noise_counters();
+        let handshake_start = Instant::now();
+        let mut seen_pairs: HashMap<String, (String, bool)> = HashMap::new();
+
         let (answer_sdp, dtls_sig_hex) = self
             .accept_signed_offer_and_create_answer(
                 identity,
@@ -933,11 +1113,45 @@ impl WebRtcTransport {
         let mut state_rx = self.state_rx.lock().await;
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
+        let mut diag_tick = tokio::time::interval(Duration::from_millis(150));
+        let mut last_periodic_log = Instant::now();
 
         loop {
             tokio::select! {
                 _ = &mut deadline => {
-                    return Err(NetworkError::WebRtc("timed out waiting for WebRTC client connection".into()));
+                    self.log_ice_candidate_pairs(&mut seen_pairs, handshake_start, true).await;
+                    let total_pairs = seen_pairs.len();
+                    let tried_pairs = seen_pairs
+                        .values()
+                        .filter(|(s, _)| s != "frozen" && s != "waiting")
+                        .count();
+                    let failed_pairs = seen_pairs.values().filter(|(s, _)| s == "failed").count();
+                    let succeeded_pairs = seen_pairs
+                        .values()
+                        .filter(|(s, _)| s == "succeeded")
+                        .count();
+                    tracing::error!(
+                        session_id = "ice_diag",
+                        event = "ice_handshake_timeout",
+                        role = "client",
+                        elapsed_ms = handshake_start.elapsed().as_millis() as u64,
+                        total_pairs,
+                        tried_pairs,
+                        failed_pairs,
+                        succeeded_pairs,
+                        "ICE/WebRTC client handshake timed out"
+                    );
+                    flush_ice_noise_warnings("webrtc");
+                    return Err(NetworkError::WebRtc(format!(
+                        "timed out waiting for WebRTC client connection (total_pairs={total_pairs}, tried={tried_pairs}, failed={failed_pairs})"
+                    )));
+                }
+                _ = diag_tick.tick() => {
+                    let periodic = last_periodic_log.elapsed() >= Duration::from_secs(2);
+                    self.log_ice_candidate_pairs(&mut seen_pairs, handshake_start, periodic).await;
+                    if periodic {
+                        last_periodic_log = Instant::now();
+                    }
                 }
                 maybe_cand = ice_rx.recv() => {
                     if let Some(cand) = maybe_cand {
@@ -1001,6 +1215,9 @@ impl WebRtcTransport {
         drop(ice_rx);
         drop(state_rx);
 
+        self.log_ice_candidate_pairs(&mut seen_pairs, handshake_start, false)
+            .await;
+        flush_ice_noise_warnings("webrtc");
         Ok(self.refresh_ice_route_info().await)
     }
 
@@ -1030,11 +1247,47 @@ impl WebRtcTransport {
     }
 
     pub async fn close(&self) -> Result<(), NetworkError> {
+        flush_ice_noise_warnings("webrtc");
         self.pc
             .close()
             .await
             .map_err(|e| NetworkError::WebRtc(format!("PeerConnection close failed: {e}")))
     }
+}
+
+fn parse_sdp_candidate_summary(
+    cand_str: &str,
+) -> (String, &'static str, &'static str, String, String, String) {
+    // Format: "candidate:<foundation> <component> <proto> <priority> <ip> <port> typ <type> ..."
+    let tokens: Vec<&str> = cand_str.split_whitespace().collect();
+    if tokens.len() < 8 {
+        return (
+            "unknown".to_string(),
+            "unknown",
+            "unknown",
+            "unknown".to_string(),
+            "0".to_string(),
+            "unknown".to_string(),
+        );
+    }
+    let proto = tokens[2].to_ascii_lowercase();
+    let ip_family = if tokens[4].contains(':') {
+        "udp6"
+    } else {
+        "udp4"
+    };
+    let (addr_fmt, scope) = format_diagnostic_ip(tokens[4]);
+    let port = tokens[5].to_string();
+    let kind = if let Some(pos) = tokens.iter().position(|&t| t == "typ") {
+        tokens
+            .get(pos + 1)
+            .copied()
+            .unwrap_or("unknown")
+            .to_string()
+    } else {
+        "unknown".to_string()
+    };
+    (kind, ip_family, scope, addr_fmt, port, proto)
 }
 
 impl SessionTransport for WebRtcTransport {

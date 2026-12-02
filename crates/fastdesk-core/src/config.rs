@@ -159,6 +159,14 @@ impl LocalRuntimeConfig {
         })
     }
 
+    /// Removes all configured TURN servers/credentials (`--stun-only` diagnostic mode).
+    pub fn disable_turn(&mut self) {
+        self.turn.urls.clear();
+        self.turn.username.zeroize();
+        self.turn.username.clear();
+        self.turn.credential = Zeroizing::new(String::new());
+    }
+
     fn apply_env_overrides(&mut self) -> Result<(), CoreError> {
         if let Ok(val) = std::env::var("FASTDESK_SIGNALING_URL") {
             self.signaling_url = val;

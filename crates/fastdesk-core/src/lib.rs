@@ -4,8 +4,14 @@ pub mod session;
 pub mod trust_store;
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::layer::{Context, Filter};
+use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 
 pub use auth::{DeviceIdentity, PairingChallenge, PairingVerifyResult};
@@ -74,14 +80,147 @@ impl Default for AppConfig {
     }
 }
 
+static OS_10051_COUNT: AtomicU64 = AtomicU64::new(0);
+static TURN_CREATE_PERM_COUNT: AtomicU64 = AtomicU64::new(0);
+static ATTR_NOT_FOUND_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Resets per-session ICE/TURN noisy warning counters.
+pub fn reset_ice_noise_counters() {
+    OS_10051_COUNT.store(0, Ordering::Relaxed);
+    TURN_CREATE_PERM_COUNT.store(0, Ordering::Relaxed);
+    ATTR_NOT_FOUND_COUNT.store(0, Ordering::Relaxed);
+}
+
+/// Emits at most one `WARN` per error category for the current session with its occurrence count.
+pub fn flush_ice_noise_warnings(session_id: &str) {
+    let os_10051 = OS_10051_COUNT.swap(0, Ordering::Relaxed);
+    if os_10051 > 0 {
+        tracing::warn!(
+            session_id,
+            event = "ice_noise_summary",
+            kind = "os_error_10051",
+            occurrences = os_10051,
+            "Suppressed repeated os error 10051 (network unreachable) to debug"
+        );
+    }
+    let turn_perm = TURN_CREATE_PERM_COUNT.swap(0, Ordering::Relaxed);
+    if turn_perm > 0 {
+        tracing::warn!(
+            session_id,
+            event = "ice_noise_summary",
+            kind = "turn_create_permission_failed",
+            occurrences = turn_perm,
+            "Suppressed repeated TURN CreatePermission failed warnings to debug"
+        );
+    }
+    let attr_not_found = ATTR_NOT_FOUND_COUNT.swap(0, Ordering::Relaxed);
+    if attr_not_found > 0 {
+        tracing::warn!(
+            session_id,
+            event = "ice_noise_summary",
+            kind = "stun_attribute_not_found",
+            occurrences = attr_not_found,
+            "Suppressed repeated STUN/ICE attribute-not-found warnings to debug"
+        );
+    }
+}
+
+#[derive(Default)]
+struct NoiseMessageVisitor {
+    is_os_10051: bool,
+    is_turn_create_perm: bool,
+    is_attr_not_found: bool,
+}
+
+impl NoiseMessageVisitor {
+    fn inspect_str(&mut self, s: &str) {
+        if s.contains("os error 10051") || s.contains("10051") && s.contains("unreachable") {
+            self.is_os_10051 = true;
+        }
+        if s.contains("CreatePermission")
+            && (s.contains("failed") || s.contains("Error") || s.contains("error"))
+        {
+            self.is_turn_create_perm = true;
+        }
+        if (s.contains("discard message from") && s.contains("attribute not found"))
+            || (s.contains("IceHandler.handle_read") && s.contains("attribute not found"))
+        {
+            self.is_attr_not_found = true;
+        }
+    }
+}
+
+impl Visit for NoiseMessageVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            let formatted = format!("{value:?}");
+            self.inspect_str(&formatted);
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" || field.name() == "error" {
+            self.inspect_str(value);
+        }
+    }
+}
+
+struct IceNoiseFilter {
+    env_filter: EnvFilter,
+}
+
+impl<S: Subscriber> Filter<S> for IceNoiseFilter {
+    fn enabled(&self, meta: &tracing::Metadata<'_>, cx: &Context<'_, S>) -> bool {
+        <EnvFilter as Filter<S>>::enabled(&self.env_filter, meta, cx)
+    }
+
+    fn event_enabled(&self, event: &Event<'_>, cx: &Context<'_, S>) -> bool {
+        let meta = event.metadata();
+        if meta.target() != "fastdesk_ice_noise"
+            && (*meta.level() == Level::WARN || *meta.level() == Level::ERROR)
+        {
+            let mut visitor = NoiseMessageVisitor::default();
+            event.record(&mut visitor);
+            if visitor.is_os_10051 {
+                OS_10051_COUNT.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    target: "fastdesk_ice_noise",
+                    source_target = meta.target(),
+                    "os error 10051 (demoted to debug)"
+                );
+                return false;
+            }
+            if visitor.is_turn_create_perm {
+                TURN_CREATE_PERM_COUNT.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    target: "fastdesk_ice_noise",
+                    source_target = meta.target(),
+                    "TURN CreatePermission failed (demoted to debug)"
+                );
+                return false;
+            }
+            if visitor.is_attr_not_found {
+                ATTR_NOT_FOUND_COUNT.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    target: "fastdesk_ice_noise",
+                    source_target = meta.target(),
+                    "STUN/ICE attribute not found (demoted to debug)"
+                );
+                return false;
+            }
+        }
+        <EnvFilter as Filter<S>>::event_enabled(&self.env_filter, event, cx)
+    }
+}
+
 /// Initializes structured tracing with `RUST_LOG` fallback to `info`.
 pub fn init_tracing(component: &str) {
-    let filter = EnvFilter::try_from_default_env()
+    let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+    let fmt_layer = tracing_subscriber::fmt::layer()
         .with_target(true)
-        .try_init();
+        .with_filter(IceNoiseFilter { env_filter });
+    let _ = tracing_subscriber::registry().with(fmt_layer).try_init();
 
     tracing::info!(
         session_id = "none",

@@ -11,8 +11,9 @@ use fastdesk_core::{
 };
 use fastdesk_input::slint_key_to_vk;
 use fastdesk_network::{
-    build_room_ws_url, FrameReassembler, IncomingPacket, LanUdpTransport, ReassembleStatus,
-    SessionTransport, SignalingClient, WebRtcTransport, MAX_UDP_DATAGRAM_BYTES,
+    build_room_ws_url, enumerate_network_interfaces, log_startup_network_interfaces,
+    probe_nat_mapping, select_ice_bind_addrs, FrameReassembler, IncomingPacket, LanUdpTransport,
+    ReassembleStatus, SessionTransport, SignalingClient, WebRtcTransport, MAX_UDP_DATAGRAM_BYTES,
 };
 use fastdesk_protocol::{
     map_client_pos_to_video_norm, ButtonState, InputEvent, MouseButton, SignalingMessage,
@@ -30,6 +31,7 @@ enum ClientTarget {
         room: String,
         pairing_code: String,
         force_relay: bool,
+        stun_only: bool,
     },
 }
 
@@ -278,12 +280,14 @@ fn start_client_session(
                     room,
                     pairing_code,
                     force_relay,
+                    stun_only,
                 } => {
                     run_webrtc_client_loop(
                         signaling_url_override,
                         room,
                         pairing_code,
                         force_relay,
+                        stun_only,
                         weak_window,
                         stop_net,
                         inp_net,
@@ -551,6 +555,7 @@ async fn run_webrtc_client_loop(
     room: String,
     pairing_code: String,
     force_relay: bool,
+    stun_only: bool,
     weak_window: Weak<MainWindow>,
     stop_net: Arc<AtomicBool>,
     inp_net: InputSender,
@@ -560,7 +565,7 @@ async fn run_webrtc_client_loop(
     dropped_net: Arc<std::sync::atomic::AtomicU64>,
     wheel_rx: crossbeam_channel::Receiver<(i16, i16)>,
 ) {
-    let runtime_cfg = match LocalRuntimeConfig::load(None) {
+    let mut runtime_cfg = match LocalRuntimeConfig::load(None) {
         Ok(c) => c,
         Err(err) => {
             let msg = format!("Config load failed: {err}");
@@ -572,6 +577,14 @@ async fn run_webrtc_client_loop(
             return;
         }
     };
+    if stun_only {
+        runtime_cfg.disable_turn();
+        tracing::info!(
+            session_id = "ice_diag",
+            event = "ice_stun_only_enabled",
+            "--stun-only enabled; ignoring all TURN servers"
+        );
+    }
 
     let sig_base = signaling_url_override.unwrap_or_else(|| runtime_cfg.signaling_url.clone());
     if sig_base.trim().is_empty() {
@@ -586,11 +599,16 @@ async fn run_webrtc_client_loop(
         return;
     }
 
-    let udp_addrs = if sig_base.contains("127.0.0.1") || sig_base.contains("localhost") {
-        vec!["127.0.0.1:0".to_string()]
-    } else {
-        vec!["0.0.0.0:0".to_string()]
-    };
+    let loopback_only = sig_base.contains("127.0.0.1") || sig_base.contains("localhost");
+    let ifaces = enumerate_network_interfaces();
+    let udp_addrs = select_ice_bind_addrs(&ifaces, loopback_only);
+    tracing::info!(
+        session_id = "ice_diag",
+        event = "ice_bind_addrs",
+        count = udp_addrs.len(),
+        addrs = ?udp_addrs,
+        "Selected Client ICE UDP bind addresses"
+    );
 
     let client_id = DeviceIdentity::generate();
     let ws_url = build_room_ws_url(&sig_base, &room, "client");
@@ -708,12 +726,18 @@ async fn run_webrtc_client_loop(
             &host_pubkey_str,
             &offer_sdp_str,
             &offer_sig_str,
-            Duration::from_secs(20),
+            Duration::from_secs(30),
         )
         .await
     {
         Ok(r) => r,
         Err(err) => {
+            tracing::error!(
+                session_id = "ice_diag",
+                event = "ice_handshake_failed",
+                error = %err,
+                "WebRTC Client handshake failed"
+            );
             let msg = format!("WebRTC handshake failed: {err}");
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(win) = weak_window.upgrade() {
@@ -920,6 +944,7 @@ fn parse_connect_target(raw: &str) -> Result<ClientTarget, String> {
             room,
             pairing_code: code,
             force_relay: false,
+            stun_only: false,
         });
     }
 
@@ -941,6 +966,7 @@ fn parse_connect_target(raw: &str) -> Result<ClientTarget, String> {
             room,
             pairing_code: code,
             force_relay: false,
+            stun_only: false,
         });
     }
 
@@ -955,9 +981,24 @@ fn cli_value(args: &[String], flag: &str) -> Option<String> {
 
 fn main() -> Result<()> {
     init_tracing("fastdesk-client");
+    let ifaces = enumerate_network_interfaces();
+    log_startup_network_interfaces("fastdesk-client", &ifaces);
 
     let args: Vec<String> = std::env::args().collect();
     let cli_webrtc = args.iter().any(|a| a == "--webrtc");
+    let cli_stun_only = args.iter().any(|a| a == "--stun-only");
+    let cli_nat_probe = args.iter().any(|a| a == "--nat-probe");
+
+    if cli_nat_probe {
+        let cfg = LocalRuntimeConfig::load(None).unwrap_or_default();
+        if let Err(err) = probe_nat_mapping(&cfg.stun_urls) {
+            tracing::warn!(session_id = "ice_diag", event = "nat_probe_failed", error = %err, "NAT probe failed");
+            eprintln!("NAT probe failed: {err}");
+        }
+        if !cli_webrtc {
+            return Ok(());
+        }
+    }
 
     let window = MainWindow::new()?;
     apply_session_state(&window, &SessionState::Disconnected);
@@ -974,7 +1015,13 @@ fn main() -> Result<()> {
         };
         let raw = addr_text.to_string();
         match parse_connect_target(&raw) {
-            Ok(target) => {
+            Ok(mut target) => {
+                if let ClientTarget::WebRtc {
+                    ref mut stun_only, ..
+                } = target
+                {
+                    *stun_only = cli_stun_only;
+                }
                 if let Some(old) = sess_connect.lock().take() {
                     old.shutdown();
                 }
@@ -1001,6 +1048,7 @@ fn main() -> Result<()> {
                 room,
                 pairing_code,
                 force_relay,
+                stun_only: cli_stun_only,
             },
             window.as_weak(),
             Arc::clone(&surface),
