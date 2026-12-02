@@ -17,6 +17,7 @@ export component ClientView inherits Rectangle {
     in property <string> wol-notice: "";
     in property <bool> gamepad-connected: false;
     in property <string> gamepad-status-text: "Gamepad: Chưa kết nối";
+    in property <bool> uac-prompt-active: false;
 
     callback back-clicked();
     callback connect-webrtc-clicked(string, string);
@@ -126,6 +127,23 @@ export component ClientView inherits Rectangle {
                                 text: root.wol-notice;
                                 color: #A7F3D0;
                                 font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if root.uac-prompt-active: Rectangle {
+                        background: #3B2606;
+                        border-color: Theme.status-connecting;
+                        border-width: 1px;
+                        border-radius: 8px;
+                        HorizontalLayout {
+                            padding: 10px;
+                            Text {
+                                text: "⚠ Host đang có UAC prompt, cần xác nhận trên máy Host";
+                                color: #FDE68A;
+                                font-size: 12px;
+                                font-weight: 600;
                                 wrap: word-wrap;
                             }
                         }

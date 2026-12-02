@@ -16,6 +16,7 @@ use slint::{ComponentHandle, Weak};
 use tokio::sync::{mpsc, Notify};
 
 use crate::privacy::PrivacyCurtainController;
+use crate::service::query_host_service_status;
 use crate::{
     generate_pairing_code, generate_room_id, persistent_host_room_id, run_host_webrtc,
     HostTrustDecision, HostUiEvent, WebRtcHostArgs,
@@ -112,7 +113,28 @@ pub fn wire_host_ui(
     window.set_host_privacy_mode(false);
     window.set_host_receive_dir(receive_dir_shared.lock().display().to_string().into());
     window.set_host_file_status("".into());
+    let init_svc = query_host_service_status();
+    window.set_host_service_running(
+        init_svc.running || init_svc.pipe_ready || init_svc.current_elevated,
+    );
+    window.set_host_service_status_text(init_svc.summary.into());
     set_host_trusted_clients_model(window, load_host_trusted_rows());
+
+    let weak_svc_refresh = window.as_weak();
+    window.on_host_refresh_service_requested(move || {
+        let w = weak_svc_refresh.clone();
+        std::thread::spawn(move || {
+            let st = query_host_service_status();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = w.upgrade() {
+                    win.set_host_service_running(
+                        st.running || st.pipe_ready || st.current_elevated,
+                    );
+                    win.set_host_service_status_text(st.summary.into());
+                }
+            });
+        });
+    });
 
     let weak_open_dir = window.as_weak();
     let recv_dir_open = Arc::clone(&receive_dir_shared);
@@ -379,6 +401,12 @@ pub fn wire_host_ui(
                                 }
                                 HostUiEvent::FileTransferStatus(text) => {
                                     win.set_host_file_status(text.into());
+                                }
+                                HostUiEvent::ServiceStatus(st) => {
+                                    win.set_host_service_running(
+                                        st.running || st.pipe_ready || st.current_elevated,
+                                    );
+                                    win.set_host_service_status_text(st.summary.into());
                                 }
                                 HostUiEvent::Metrics(m) => {
                                     let txt = format!(

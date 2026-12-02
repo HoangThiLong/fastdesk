@@ -1,4 +1,5 @@
 pub mod privacy;
+pub mod service;
 pub mod ui_glue;
 
 use std::net::SocketAddr;
@@ -7,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::service::{query_host_service_status, ElevatedInputClient, HostServiceStatus};
 use anyhow::Result;
 use fastdesk_capture::{DxgiCapturer, ScreenCapturer};
 use fastdesk_codec::{EncodedFrame, OpenH264Encoder, VideoConfig, VideoEncoder};
@@ -51,6 +53,7 @@ pub enum HostUiEvent {
     ClearTrustPrompt,
     TrustedClientsUpdated,
     FileTransferStatus(String),
+    ServiceStatus(HostServiceStatus),
     Metrics(SessionMetrics),
     Stopped,
     Error(String),
@@ -366,6 +369,39 @@ pub fn run_smoke_capture(target_frames: u32, synthetic: bool) -> Result<()> {
     Ok(())
 }
 
+fn inject_remote_event(
+    session_id: u64,
+    injector: &mut Win32InputInjector,
+    gamepad_injector: &mut GamepadInjector<ViGEmBackend>,
+    elevated_input: &mut ElevatedInputClient,
+    ev: &fastdesk_protocol::InputEvent,
+) {
+    match gamepad_injector.inject(ev) {
+        Ok(true) => {}
+        Ok(false) => {
+            if matches!(elevated_input.try_inject(ev), Ok(true)) {
+                return;
+            }
+            if let Err(err) = injector.inject(ev) {
+                tracing::debug!(
+                    session_id,
+                    event = "input_inject_error",
+                    error = %err,
+                    "SendInput failed"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::debug!(
+                session_id,
+                event = "gamepad_inject_error",
+                error = %err,
+                "Gamepad injection failed"
+            );
+        }
+    }
+}
+
 pub async fn run_host_server(
     bind_addr: SocketAddr,
     bitrate_bps: u32,
@@ -379,6 +415,7 @@ pub async fn run_host_server(
     let transport = Arc::new(LanUdpTransport::bind(config.host_bind, None).await?);
     let mut injector = Win32InputInjector::new(enable_input);
     let mut gamepad_injector: GamepadInjector<ViGEmBackend> = GamepadInjector::new(enable_input);
+    let mut elevated_input = ElevatedInputClient::new();
     let mut lan_file_peer = FileTransferPeer::new(default_receive_dir());
     let mut seen_seqs = [0u32; 16];
     let mut seen_cursor = 0usize;
@@ -605,27 +642,13 @@ pub async fn run_host_server(
                     WireMessage::Input(ev) => {
                         if let Some(sess) = active.as_mut().filter(|s| s.peer == from) {
                             sess.heartbeat.mark_rx();
-                            match gamepad_injector.inject(&ev) {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    if let Err(err) = injector.inject(&ev) {
-                                        tracing::debug!(
-                                            session_id = sess.session_id,
-                                            event = "input_inject_error",
-                                            error = %err,
-                                            "SendInput failed"
-                                        );
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::debug!(
-                                        session_id = sess.session_id,
-                                        event = "gamepad_inject_error",
-                                        error = %err,
-                                        "Gamepad injection failed"
-                                    );
-                                }
-                            }
+                            inject_remote_event(
+                                sess.session_id,
+                                &mut injector,
+                                &mut gamepad_injector,
+                                &mut elevated_input,
+                                &ev,
+                            );
                         }
                     }
                     WireMessage::ReliableInput { seq, event } => {
@@ -637,27 +660,13 @@ pub async fn run_host_server(
                             if !seen_seqs.contains(&seq) {
                                 seen_seqs[seen_cursor] = seq;
                                 seen_cursor = (seen_cursor + 1) % seen_seqs.len();
-                                match gamepad_injector.inject(&event) {
-                                    Ok(true) => {}
-                                    Ok(false) => {
-                                        if let Err(err) = injector.inject(&event) {
-                                            tracing::debug!(
-                                                session_id = sess.session_id,
-                                                event = "reliable_input_inject_error",
-                                                error = %err,
-                                                "SendInput failed"
-                                            );
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::debug!(
-                                            session_id = sess.session_id,
-                                            event = "reliable_gamepad_inject_error",
-                                            error = %err,
-                                            "Gamepad injection failed"
-                                        );
-                                    }
-                                }
+                                inject_remote_event(
+                                    sess.session_id,
+                                    &mut injector,
+                                    &mut gamepad_injector,
+                                    &mut elevated_input,
+                                    &event,
+                                );
                             }
                         }
                     }
@@ -669,6 +678,7 @@ pub async fn run_host_server(
                                 peer = %from,
                                 "Client disconnected; releasing held keys and returning to idle"
                             );
+                            let _ = elevated_input.try_release_all();
                             let _ = injector.release_all();
                             let _ = gamepad_injector.release_all();
                             old.shutdown().await;
@@ -812,7 +822,13 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
         .unwrap_or_else(|| Arc::new(Mutex::new(default_receive_dir())));
     let mut injector = Win32InputInjector::new(true);
     let mut gamepad_injector: GamepadInjector<ViGEmBackend> = GamepadInjector::new(true);
+    let mut elevated_input = ElevatedInputClient::new();
     let mut next_session_id = 1u64;
+
+    emit_host_event(
+        &event_tx,
+        HostUiEvent::ServiceStatus(query_host_service_status()),
+    );
 
     struct AcceptedClientInfo {
         device_id: String,
@@ -1188,6 +1204,7 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
         next_session_id = next_session_id.wrapping_add(1);
         let mut seen_seqs = [0u32; 16];
         let mut seen_cursor = 0usize;
+        let _ = elevated_input.try_release_all();
         let _ = injector.release_all();
         let _ = gamepad_injector.release_all();
         let mut file_peer = FileTransferPeer::new(receive_dir_shared.lock().clone());
@@ -1274,12 +1291,52 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
 
         let mut heartbeat = HeartbeatTracker::new(Duration::from_secs(6));
         let mut timeout_tick = tokio::time::interval(Duration::from_secs(1));
+        let mut desktop_poll_tick = tokio::time::interval(Duration::from_millis(250));
         let mut metrics_tick = tokio::time::interval(Duration::from_secs(30));
         metrics_tick.tick().await;
         let mut exit_app = false;
 
+        let (mut last_uac_active, mut last_service_elevated) =
+            elevated_input.poll_desktop_uac_state();
+        if last_uac_active || last_service_elevated {
+            let _ = transport
+                .send_control(&WireMessage::HostDesktopState {
+                    uac_active: last_uac_active,
+                    service_elevated: last_service_elevated,
+                })
+                .await;
+        }
+        let mut service_poll_counter = 0u8;
+
         loop {
             tokio::select! {
+                _ = desktop_poll_tick.tick() => {
+                    let (uac_active, service_elevated) = elevated_input.poll_desktop_uac_state();
+                    if uac_active != last_uac_active || service_elevated != last_service_elevated {
+                        last_uac_active = uac_active;
+                        last_service_elevated = service_elevated;
+                        tracing::info!(
+                            session_id,
+                            event = "host_desktop_state_changed",
+                            uac_active,
+                            service_elevated,
+                            "Host desktop state changed (UAC/Secure Desktop or Elevated Service)"
+                        );
+                        let _ = transport
+                            .send_control(&WireMessage::HostDesktopState {
+                                uac_active,
+                                service_elevated,
+                            })
+                            .await;
+                    }
+                    service_poll_counter = service_poll_counter.wrapping_add(1);
+                    if service_poll_counter.is_multiple_of(16) {
+                        emit_host_event(
+                            &event_tx,
+                            HostUiEvent::ServiceStatus(query_host_service_status()),
+                        );
+                    }
+                }
                 _ = tokio::signal::ctrl_c() => {
                     tracing::info!(session_id, event = "host_shutdown", "Ctrl+C received");
                     let _ = transport.send_control(&WireMessage::Disconnect).await;
@@ -1417,18 +1474,15 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
                             let allowed = input_flag.load(Ordering::Relaxed);
                             gamepad_injector.set_enabled(allowed);
                             if allowed {
-                                match gamepad_injector.inject(&ev) {
-                                    Ok(true) => {}
-                                    Ok(false) => {
-                                        if let Err(err) = injector.inject(&ev) {
-                                            tracing::debug!(session_id, event = "input_inject_error", error = %err, "SendInput failed");
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::debug!(session_id, event = "gamepad_inject_error", error = %err, "Gamepad injection failed");
-                                    }
-                                }
+                                inject_remote_event(
+                                    session_id,
+                                    &mut injector,
+                                    &mut gamepad_injector,
+                                    &mut elevated_input,
+                                    &ev,
+                                );
                             } else {
+                                let _ = elevated_input.try_release_all();
                                 let _ = injector.release_all();
                                 let _ = gamepad_injector.release_all();
                             }
@@ -1442,18 +1496,15 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
                                 let allowed = input_flag.load(Ordering::Relaxed);
                                 gamepad_injector.set_enabled(allowed);
                                 if allowed {
-                                    match gamepad_injector.inject(&event) {
-                                        Ok(true) => {}
-                                        Ok(false) => {
-                                            if let Err(err) = injector.inject(&event) {
-                                                tracing::debug!(session_id, event = "reliable_input_inject_error", error = %err, "SendInput failed");
-                                            }
-                                        }
-                                        Err(err) => {
-                                            tracing::debug!(session_id, event = "reliable_gamepad_inject_error", error = %err, "Gamepad injection failed");
-                                        }
-                                    }
+                                    inject_remote_event(
+                                        session_id,
+                                        &mut injector,
+                                        &mut gamepad_injector,
+                                        &mut elevated_input,
+                                        &event,
+                                    );
                                 } else {
+                                    let _ = elevated_input.try_release_all();
                                     let _ = injector.release_all();
                                     let _ = gamepad_injector.release_all();
                                 }
@@ -1485,6 +1536,7 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
             }
         }
 
+        let _ = elevated_input.try_release_all();
         let _ = injector.release_all();
         let _ = gamepad_injector.release_all();
         drop(file_peer);

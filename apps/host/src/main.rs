@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 
 use anyhow::Result;
 use fastdesk_core::{init_tracing, AppConfig, LocalRuntimeConfig};
+use fastdesk_host::service::{run_elevated_worker, run_windows_service};
 use fastdesk_host::ui_glue::wire_host_ui;
 use fastdesk_host::{run_host_server, run_host_webrtc, run_smoke_capture, WebRtcHostArgs};
 use fastdesk_network::{
@@ -32,11 +33,20 @@ fn run_host_gui(interfaces: Vec<fastdesk_network::NetworkInterfaceInfo>) -> Resu
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--service") {
+        init_tracing("fastdesk-service");
+        return run_windows_service();
+    }
+    if args.iter().any(|a| a == "--elevated-worker") {
+        init_tracing("fastdesk-elevated-worker");
+        return run_elevated_worker();
+    }
+
     init_tracing("fastdesk-host");
     let ifaces = enumerate_network_interfaces();
     log_startup_network_interfaces("fastdesk-host", &ifaces);
 
-    let args: Vec<String> = std::env::args().collect();
     if args.len() <= 1 {
         return run_host_gui(ifaces);
     }

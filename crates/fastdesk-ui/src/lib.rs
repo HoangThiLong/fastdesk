@@ -134,6 +134,7 @@ pub fn apply_session_state(window: &MainWindow, state: &SessionState) {
             window.set_file_transfer_active(false);
             window.set_file_transfer_progress(0.0);
             window.set_file_transfer_label("".into());
+            window.set_uac_prompt_active(false);
         }
         SessionState::Connecting => {
             window.set_status_code("connecting".into());

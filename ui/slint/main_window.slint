@@ -36,6 +36,8 @@ export component MainWindow inherits Window {
     in-out property <string> host-metrics-text: "";
     in-out property <string> host-receive-dir: "";
     in-out property <string> host-file-status: "";
+    in-out property <bool> host-service-running: false;
+    in-out property <string> host-service-status-text: "Service: Đang kiểm tra...";
     in-out property <bool> host-trust-prompt-visible: false;
     in-out property <string> host-trust-prompt-device-id: "";
     in-out property <string> host-trust-prompt-name: "";
@@ -52,6 +54,7 @@ export component MainWindow inherits Window {
     in-out property <string> wol-notice: "";
     in-out property <bool> gamepad-connected: false;
     in-out property <string> gamepad-status-text: "Gamepad: Chưa kết nối";
+    in-out property <bool> uac-prompt-active: false;
 
     // StreamView fields
     in-out property <string> route-label: "Direct P2P";
@@ -82,6 +85,7 @@ export component MainWindow inherits Window {
     callback host-privacy-mode-toggled(bool);
     callback host-open-receive-dir-requested();
     callback host-send-file-requested();
+    callback host-refresh-service-requested();
     callback host-start-requested(string, string, int, bool);
     callback host-stop-requested();
     callback host-trust-decision(bool);
@@ -134,6 +138,8 @@ export component MainWindow inherits Window {
         host-metrics-text: root.host-metrics-text;
         receive-dir <=> root.host-receive-dir;
         file-transfer-status: root.host-file-status;
+        service-running: root.host-service-running;
+        service-status-text: root.host-service-status-text;
         trust-prompt-visible: root.host-trust-prompt-visible;
         trust-prompt-name: root.host-trust-prompt-name;
         trust-prompt-fingerprint: root.host-trust-prompt-fingerprint;
@@ -158,6 +164,9 @@ export component MainWindow inherits Window {
         }
         send-file-clicked => {
             root.host-send-file-requested();
+        }
+        refresh-service-clicked => {
+            root.host-refresh-service-requested();
         }
         start-host-clicked(room, code, br-idx, allow) => {
             root.host-start-requested(room, code, br-idx, allow);
@@ -190,6 +199,7 @@ export component MainWindow inherits Window {
         wol-notice: root.wol-notice;
         gamepad-connected: root.gamepad-connected;
         gamepad-status-text: root.gamepad-status-text;
+        uac-prompt-active: root.uac-prompt-active;
         back-clicked => {
             root.navigate-home();
         }
@@ -230,6 +240,7 @@ export component MainWindow inherits Window {
         remote-control-enabled: root.remote-control-enabled;
         gamepad-connected: root.gamepad-connected;
         gamepad-status-text: root.gamepad-status-text;
+        uac-prompt-active: root.uac-prompt-active;
         file-transfer-visible: root.file-transfer-visible;
         file-transfer-active: root.file-transfer-active;
         file-transfer-progress: root.file-transfer-progress;

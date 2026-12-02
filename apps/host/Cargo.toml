@@ -22,6 +22,8 @@ fastdesk-network = { path = "../../crates/fastdesk-network" }
 fastdesk-protocol = { path = "../../crates/fastdesk-protocol" }
 fastdesk-ui = { path = "../../crates/fastdesk-ui" }
 parking_lot = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
 slint = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

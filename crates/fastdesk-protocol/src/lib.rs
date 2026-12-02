@@ -181,6 +181,11 @@ pub enum WireMessage {
         transfer_id: u64,
         reason: String,
     },
+    /// Notifies Client when Host enters/exits a UAC Secure Desktop or whether elevated input is active.
+    HostDesktopState {
+        uac_active: bool,
+        service_elevated: bool,
+    },
 }
 
 /// Serializes a `WireMessage` into `out` without allocating if capacity suffices.
@@ -368,6 +373,10 @@ mod tests {
             WireMessage::FileCancel {
                 transfer_id: 77,
                 reason: "cancelled by user".into(),
+            },
+            WireMessage::HostDesktopState {
+                uac_active: true,
+                service_elevated: true,
             },
         ];
 

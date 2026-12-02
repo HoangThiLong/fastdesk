@@ -16,6 +16,7 @@ export component StreamView inherits Rectangle {
     in property <bool> remote-control-enabled: false;
     in property <bool> gamepad-connected: false;
     in property <string> gamepad-status-text: "Gamepad: Chưa kết nối";
+    in property <bool> uac-prompt-active: false;
     in property <bool> file-transfer-visible: false;
     in property <bool> file-transfer-active: false;
     in property <float> file-transfer-progress: 0.0;
@@ -37,6 +38,27 @@ export component StreamView inherits Rectangle {
 
     VerticalLayout {
         spacing: 0px;
+
+        // UAC Secure Desktop warning banner when Host is showing an elevation prompt
+        if root.uac-prompt-active: Rectangle {
+            height: 36px;
+            background: #3B2606;
+            border-width: 1px;
+            border-color: Theme.status-connecting;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                alignment: center;
+                Text {
+                    text: "⚠ Host đang có UAC prompt, cần xác nhận trên máy Host (Secure Desktop tạm chặn điều khiển từ xa)";
+                    color: #FDE68A;
+                    font-size: 12px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+            }
+        }
 
         // Main video canvas occupies majority of screen
         video-focus := FocusScope {

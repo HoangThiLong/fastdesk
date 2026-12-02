@@ -159,6 +159,7 @@ fn wire_message_kind_label(msg: &WireMessage) -> &'static str {
         WireMessage::FileAck { .. } => "FileAck",
         WireMessage::FileComplete { .. } => "FileComplete",
         WireMessage::FileCancel { .. } => "FileCancel",
+        WireMessage::HostDesktopState { .. } => "HostDesktopState",
         WireMessage::Disconnect => "Disconnect",
         WireMessage::Hello { .. } => "Hello",
         WireMessage::HelloAck { .. } => "HelloAck",

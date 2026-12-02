@@ -1520,6 +1520,8 @@ dependencies = [
  "fastdesk-protocol",
  "fastdesk-ui",
  "parking_lot 0.13.0",
+ "postcard",
+ "serde",
  "slint",
  "tokio",
  "tracing",

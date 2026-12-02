@@ -71,7 +71,8 @@ pub fn classify_wire_message_channel(msg: &WireMessage) -> InputChannelKind {
         | WireMessage::FileChunk { .. }
         | WireMessage::FileAck { .. }
         | WireMessage::FileComplete { .. }
-        | WireMessage::FileCancel { .. } => InputChannelKind::Reliable,
+        | WireMessage::FileCancel { .. }
+        | WireMessage::HostDesktopState { .. } => InputChannelKind::Reliable,
     }
 }
 

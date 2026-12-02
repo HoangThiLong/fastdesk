@@ -940,6 +940,14 @@ async fn run_lan_udp_client_loop(
                     IncomingPacket::Control(WireMessage::InputAck { seq }) => {
                         inp_net.pending_reliable.lock().retain(|item| item.seq != seq);
                     }
+                    IncomingPacket::Control(WireMessage::HostDesktopState { uac_active, .. }) => {
+                        let weak_uac = weak_window.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(win) = weak_uac.upgrade() {
+                                win.set_uac_prompt_active(uac_active);
+                            }
+                        });
+                    }
                     IncomingPacket::Control(WireMessage::Disconnect) => {
                         let weak_disc = weak_window.clone();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -1489,6 +1497,14 @@ async fn run_webrtc_client_loop(
                                 }
                             }
                         }
+                    }
+                    WireMessage::HostDesktopState { uac_active, .. } => {
+                        let weak_uac = weak_window.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(win) = weak_uac.upgrade() {
+                                win.set_uac_prompt_active(uac_active);
+                            }
+                        });
                     }
                     WireMessage::Disconnect => {
                         let weak_disc = weak_window.clone();

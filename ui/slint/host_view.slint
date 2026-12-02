@@ -17,6 +17,8 @@ export component HostView inherits Rectangle {
     in property <string> host-metrics-text: "";
     in-out property <string> receive-dir: "";
     in property <string> file-transfer-status: "";
+    in property <bool> service-running: false;
+    in property <string> service-status-text: "Service: Đang kiểm tra...";
     in property <bool> trust-prompt-visible: false;
     in property <string> trust-prompt-name: "";
     in property <string> trust-prompt-fingerprint: "";
@@ -29,6 +31,7 @@ export component HostView inherits Rectangle {
     callback privacy-mode-toggled(bool);
     callback open-receive-dir-clicked();
     callback send-file-clicked();
+    callback refresh-service-clicked();
     callback start-host-clicked(string, string, int, bool);
     callback stop-host-clicked();
     callback trust-decision-clicked(bool);
@@ -224,6 +227,48 @@ export component HostView inherits Rectangle {
                                 color: Theme.status-connected;
                                 font-size: 11px;
                                 wrap: word-wrap;
+                            }
+                        }
+
+                        // Windows Service status bar (Admin / UAC support)
+                        Rectangle {
+                            background: root.service-running ? #132A22 : Theme.elevated;
+                            border-color: root.service-running ? Theme.status-connected : Theme.border;
+                            border-width: 1px;
+                            border-radius: 8px;
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                alignment: space-between;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        y: (parent.height - self.height) / 2;
+                                        background: root.service-running ? Theme.status-connected : Theme.status-connecting;
+                                    }
+                                    Text {
+                                        text: root.service-status-text;
+                                        color: root.service-running ? #A7F3D0 : Theme.text-primary;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Button {
+                                    text: "Kiểm tra";
+                                    clicked => {
+                                        root.refresh-service-clicked();
+                                    }
+                                }
                             }
                         }
 
