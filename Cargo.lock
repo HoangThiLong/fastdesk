@@ -1522,6 +1522,7 @@ dependencies = [
  "slint",
  "tokio",
  "tracing",
+ "windows",
 ]
 
 [[package]]

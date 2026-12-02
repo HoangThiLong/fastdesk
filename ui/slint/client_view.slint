@@ -14,10 +14,12 @@ export component ClientView inherits Rectangle {
     in property <bool> is-connecting: false;
     in property <[TrustedDeviceRow]> trusted-devices: [];
     in property <bool> is-probing-trusted: false;
+    in property <string> wol-notice: "";
 
     callback back-clicked();
     callback connect-webrtc-clicked(string, string);
     callback connect-trusted-clicked(string);
+    callback wake-trusted-clicked(string);
     callback remove-trusted-clicked(string);
     callback refresh-trusted-clicked();
     callback connect-lan-clicked(string);
@@ -111,6 +113,22 @@ export component ClientView inherits Rectangle {
                         }
                     }
 
+                    if root.wol-notice != "": Rectangle {
+                        background: #132A22;
+                        border-color: Theme.status-connected;
+                        border-width: 1px;
+                        border-radius: 8px;
+                        HorizontalLayout {
+                            padding: 10px;
+                            Text {
+                                text: root.wol-notice;
+                                color: #A7F3D0;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
                     if root.trusted-devices.length == 0: Rectangle {
                         vertical-stretch: 1;
                         background: Theme.elevated;
@@ -198,7 +216,8 @@ export component ClientView inherits Rectangle {
                                     }
 
                                     Text {
-                                        text: "Room: " + dev.room-id + " · ID: " + dev.fingerprint;
+                                        text: "Room: " + dev.room-id + " · ID: " + dev.fingerprint
+                                            + (dev.has-mac ? " · MAC: " + dev.mac-address : " · MAC: chưa lưu");
                                         color: Theme.text-muted;
                                         font-size: 11px;
                                         wrap: word-wrap;
@@ -213,6 +232,13 @@ export component ClientView inherits Rectangle {
                                             enabled: !root.is-connecting;
                                             clicked => {
                                                 root.connect-trusted-clicked(dev.device-id);
+                                            }
+                                        }
+                                        Button {
+                                            text: "Đánh thức";
+                                            enabled: !root.is-connecting && dev.has-mac;
+                                            clicked => {
+                                                root.wake-trusted-clicked(dev.device-id);
                                             }
                                         }
                                         Button {

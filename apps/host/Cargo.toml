@@ -25,3 +25,4 @@ parking_lot = { workspace = true }
 slint = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+windows = { workspace = true }

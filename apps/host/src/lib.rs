@@ -1,3 +1,4 @@
+pub mod privacy;
 pub mod ui_glue;
 
 use std::net::SocketAddr;
@@ -9,11 +10,11 @@ use anyhow::Result;
 use fastdesk_capture::{DxgiCapturer, ScreenCapturer};
 use fastdesk_codec::{EncodedFrame, OpenH264Encoder, VideoConfig, VideoEncoder};
 use fastdesk_core::{
-    build_probe_response_payload, current_unix_secs, load_or_create_persistent_identity,
-    local_device_name, process_working_set_mb, pubkey_fingerprint, verify_device_id_matches_pubkey,
-    verify_trusted_auth_token, AppConfig, DeviceIdentity, HeartbeatTracker, KeyringTrustStore,
-    LatestQueue, LocalRuntimeConfig, PairingChallenge, PairingVerifyResult, SessionMetrics,
-    TrustStore,
+    build_probe_response_payload, current_unix_secs, detect_primary_mac_address,
+    load_or_create_persistent_identity, local_device_name, process_working_set_mb,
+    pubkey_fingerprint, verify_device_id_matches_pubkey, verify_trusted_auth_token, AppConfig,
+    DeviceIdentity, HeartbeatTracker, KeyringTrustStore, LatestQueue, LocalRuntimeConfig,
+    PairingChallenge, PairingVerifyResult, SessionMetrics, TrustStore,
 };
 use fastdesk_input::{InputInjector, Win32InputInjector};
 use fastdesk_network::{
@@ -761,6 +762,7 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
     let _keep_relay_alive = &local_relay;
     let host_identity = load_or_create_persistent_identity();
     let host_name = local_device_name();
+    let host_mac = detect_primary_mac_address();
     let mut injector = Win32InputInjector::new(true);
     let mut next_session_id = 1u64;
 
@@ -1107,6 +1109,17 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
+        if client_info.already_trusted {
+            if let Some(ref mac) = host_mac {
+                let _ = transport
+                    .send_control(&WireMessage::HostNetworkInfo {
+                        host_device_id: host_identity.device_id(),
+                        host_mac: mac.clone(),
+                    })
+                    .await;
+            }
+        }
+
         let mut pending_trust_client = if !client_info.already_trusted && event_tx.is_some() {
             let fp = pubkey_fingerprint(&client_info.pubkey_hex)
                 .unwrap_or_else(|_| client_info.device_id.clone());
@@ -1246,6 +1259,7 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
                                             host_pubkey_hex: host_identity.public_key_hex(),
                                             room_id: args.room.clone(),
                                             issued_token: raw_token.to_string(),
+                                            host_mac: host_mac.clone(),
                                         };
                                         if let Err(err) = transport.send_control(&grant).await {
                                             tracing::warn!(session_id, event = "trust_grant_send_failed", error = %err, "Failed sending TrustGrant");

@@ -30,6 +30,7 @@ export component MainWindow inherits Window {
     in-out property <string> host-pairing-code: "";
     in-out property <int> host-bitrate-index: 1;
     in-out property <bool> host-allow-control: false;
+    in-out property <bool> host-privacy-mode: false;
     in-out property <bool> host-running: false;
     in-out property <string> host-copied-hint: "";
     in-out property <string> host-metrics-text: "";
@@ -46,6 +47,7 @@ export component MainWindow inherits Window {
     in-out property <bool> lan-fallback: false;
     in-out property <[TrustedDeviceRow]> trusted-devices: [];
     in-out property <bool> is-probing-trusted: false;
+    in-out property <string> wol-notice: "";
 
     // StreamView fields
     in-out property <string> route-label: "Direct P2P";
@@ -69,6 +71,7 @@ export component MainWindow inherits Window {
     callback host-regenerate-requested();
     callback host-copy-code-requested(string);
     callback host-allow-control-toggled(bool);
+    callback host-privacy-mode-toggled(bool);
     callback host-start-requested(string, string, int, bool);
     callback host-stop-requested();
     callback host-trust-decision(bool);
@@ -76,6 +79,7 @@ export component MainWindow inherits Window {
 
     callback connect-webrtc-requested(string, string);
     callback connect-trusted-requested(string);
+    callback wake-trusted-requested(string);
     callback remove-trusted-requested(string);
     callback refresh-trusted-requested();
     callback connect-lan-requested(string);
@@ -108,6 +112,7 @@ export component MainWindow inherits Window {
         pairing-code <=> root.host-pairing-code;
         bitrate-index <=> root.host-bitrate-index;
         allow-control <=> root.host-allow-control;
+        privacy-mode <=> root.host-privacy-mode;
         host-running: root.host-running;
         can-go-home: root.can-go-home;
         copied-hint: root.host-copied-hint;
@@ -130,6 +135,9 @@ export component MainWindow inherits Window {
         }
         allow-control-toggled(checked) => {
             root.host-allow-control-toggled(checked);
+        }
+        privacy-mode-toggled(checked) => {
+            root.host-privacy-mode-toggled(checked);
         }
         start-host-clicked(room, code, br-idx, allow) => {
             root.host-start-requested(room, code, br-idx, allow);
@@ -159,6 +167,7 @@ export component MainWindow inherits Window {
         is-connecting: root.is-connecting;
         trusted-devices: root.trusted-devices;
         is-probing-trusted: root.is-probing-trusted;
+        wol-notice: root.wol-notice;
         back-clicked => {
             root.navigate-home();
         }
@@ -167,6 +176,9 @@ export component MainWindow inherits Window {
         }
         connect-trusted-clicked(dev-id) => {
             root.connect-trusted-requested(dev-id);
+        }
+        wake-trusted-clicked(dev-id) => {
+            root.wake-trusted-requested(dev-id);
         }
         remove-trusted-clicked(dev-id) => {
             root.remove-trusted-requested(dev-id);

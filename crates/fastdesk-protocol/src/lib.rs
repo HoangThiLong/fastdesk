@@ -99,6 +99,12 @@ pub enum WireMessage {
         host_pubkey_hex: String,
         room_id: String,
         issued_token: String,
+        host_mac: Option<String>,
+    },
+    /// Updates an already-trusted Host's Wake-on-LAN MAC address over DTLS `input-reliable`.
+    HostNetworkInfo {
+        host_device_id: String,
+        host_mac: String,
     },
 }
 
@@ -230,6 +236,11 @@ mod tests {
                 host_pubkey_hex: "aa".repeat(32),
                 room_id: "fd-012345".into(),
                 issued_token: "secret-tok".into(),
+                host_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+            },
+            WireMessage::HostNetworkInfo {
+                host_device_id: "0123456789abcdef0123456789abcdef".into(),
+                host_mac: "AA:BB:CC:DD:EE:FF".into(),
             },
         ];
 

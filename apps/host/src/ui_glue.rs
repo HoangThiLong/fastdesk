@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use slint::{ComponentHandle, Weak};
 use tokio::sync::{mpsc, Notify};
 
+use crate::privacy::PrivacyCurtainController;
 use crate::{
     generate_pairing_code, generate_room_id, persistent_host_room_id, run_host_webrtc,
     HostTrustDecision, HostUiEvent, WebRtcHostArgs,
@@ -22,6 +23,8 @@ pub struct HostSessionHandle {
     stop_notify: Arc<Notify>,
     enable_input: Arc<AtomicBool>,
     trust_decision_tx: mpsc::UnboundedSender<HostTrustDecision>,
+    session_connected: Arc<AtomicBool>,
+    curtain: Arc<PrivacyCurtainController>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -35,6 +38,8 @@ impl HostSessionHandle {
     }
 
     pub fn shutdown(mut self) {
+        self.session_connected.store(false, Ordering::Release);
+        let _ = self.curtain.set_active(false);
         self.stop.store(true, Ordering::Relaxed);
         self.stop_notify.notify_waiters();
         if let Some(handle) = self.thread.take() {
@@ -58,6 +63,8 @@ fn load_host_trusted_rows() -> Vec<TrustedDeviceRow> {
                 name: d.name.into(),
                 fingerprint: fp.into(),
                 room_id: "".into(),
+                mac_address: "".into(),
+                has_mac: false,
                 online: false,
                 status_text: "Tin cậy".into(),
             }
@@ -74,12 +81,42 @@ pub fn wire_host_ui(
     stun_only: bool,
 ) -> Arc<Mutex<Option<HostSessionHandle>>> {
     let active_host: Arc<Mutex<Option<HostSessionHandle>>> = Arc::new(Mutex::new(None));
+    let privacy_desired = Arc::new(AtomicBool::new(false));
+    let session_connected = Arc::new(AtomicBool::new(false));
+    let weak_esc = window.as_weak();
+    let privacy_esc = Arc::clone(&privacy_desired);
+    let curtain = Arc::new(PrivacyCurtainController::new(Arc::new(move || {
+        privacy_esc.store(false, Ordering::Release);
+        let w = weak_esc.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_host_privacy_mode(false);
+            }
+        });
+    })));
 
     window.set_host_room_id(persistent_host_room_id().into());
     window.set_host_pairing_code(generate_pairing_code().into());
     window.set_host_bitrate_index(index_from_bitrate_kbps(3000));
     window.set_host_allow_control(false);
+    window.set_host_privacy_mode(false);
     set_host_trusted_clients_model(window, load_host_trusted_rows());
+
+    let weak_priv = window.as_weak();
+    let priv_toggle = Arc::clone(&privacy_desired);
+    let conn_priv = Arc::clone(&session_connected);
+    let curtain_toggle = Arc::clone(&curtain);
+    window.on_host_privacy_mode_toggled(move |enabled| {
+        priv_toggle.store(enabled, Ordering::Release);
+        let should_show = enabled && conn_priv.load(Ordering::Acquire);
+        if let Err(err) = curtain_toggle.set_active(should_show) {
+            priv_toggle.store(false, Ordering::Release);
+            if let Some(win) = weak_priv.upgrade() {
+                win.set_host_privacy_mode(false);
+                win.set_error_message(format_ui_error(&err).into());
+            }
+        }
+    });
 
     let weak_regen = window.as_weak();
     window.on_host_regenerate_requested(move || {
@@ -144,6 +181,9 @@ pub fn wire_host_ui(
 
     let weak_start = window.as_weak();
     let host_start = Arc::clone(&active_host);
+    let priv_start = Arc::clone(&privacy_desired);
+    let conn_start = Arc::clone(&session_connected);
+    let curtain_start = Arc::clone(&curtain);
     window.on_host_start_requested(move |room_text, code_text, bitrate_idx, allow_control| {
         let Some(win) = weak_start.upgrade() else {
             return;
@@ -190,6 +230,12 @@ pub fn wire_host_ui(
         let ifaces_bg = interfaces.clone();
         let sig_bg = signaling_url_override.clone();
         let weak_events: Weak<MainWindow> = weak_start.clone();
+        let priv_ev = Arc::clone(&priv_start);
+        let conn_ev = Arc::clone(&conn_start);
+        let curtain_ev = Arc::clone(&curtain_start);
+        let priv_handle = Arc::clone(&priv_start);
+        let conn_handle = Arc::clone(&conn_start);
+        let curtain_handle = Arc::clone(&curtain_start);
 
         let thread = std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -216,6 +262,32 @@ pub fn wire_host_ui(
                 let weak_ui = weak_events.clone();
                 let ui_pump = tokio::spawn(async move {
                     while let Some(ev) = ev_rx.recv().await {
+                        match &ev {
+                            HostUiEvent::WaitingForClient
+                            | HostUiEvent::Connecting
+                            | HostUiEvent::ClearTrustPrompt
+                            | HostUiEvent::Stopped => {
+                                conn_ev.store(false, Ordering::Release);
+                                let _ = curtain_ev.set_active(false);
+                            }
+                            HostUiEvent::Connected { .. } => {
+                                conn_ev.store(true, Ordering::Release);
+                                if priv_ev.load(Ordering::Acquire) {
+                                    if let Err(err) = curtain_ev.set_active(true) {
+                                        priv_ev.store(false, Ordering::Release);
+                                        let w_err = weak_ui.clone();
+                                        let msg = format_ui_error(&err);
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(win) = w_err.upgrade() {
+                                                win.set_host_privacy_mode(false);
+                                                win.set_error_message(msg.into());
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                         let w = weak_ui.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             let Some(win) = w.upgrade() else {
@@ -313,21 +385,30 @@ pub fn wire_host_ui(
                 }
 
                 let _ = ui_pump.await;
+                conn_handle.store(false, Ordering::Release);
+                let _ = curtain_handle.set_active(false);
             });
         });
 
+        let _ = &priv_handle;
         *host_start.lock() = Some(HostSessionHandle {
             stop,
             stop_notify,
             enable_input: enable_input_flag,
             trust_decision_tx: trust_tx,
+            session_connected: Arc::clone(&conn_start),
+            curtain: Arc::clone(&curtain_start),
             thread: Some(thread),
         });
     });
 
     let weak_stop = window.as_weak();
     let host_stop = Arc::clone(&active_host);
+    let conn_stop = Arc::clone(&session_connected);
+    let curtain_stop = Arc::clone(&curtain);
     window.on_host_stop_requested(move || {
+        conn_stop.store(false, Ordering::Release);
+        let _ = curtain_stop.set_active(false);
         if let Some(old) = host_stop.lock().take() {
             old.shutdown();
         }

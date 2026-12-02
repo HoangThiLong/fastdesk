@@ -48,7 +48,8 @@ pub fn classify_wire_message_channel(msg: &WireMessage) -> InputChannelKind {
         | WireMessage::ReliableInput { .. }
         | WireMessage::InputAck { .. }
         | WireMessage::SetBitrate { .. }
-        | WireMessage::TrustGrant { .. } => InputChannelKind::Reliable,
+        | WireMessage::TrustGrant { .. }
+        | WireMessage::HostNetworkInfo { .. } => InputChannelKind::Reliable,
     }
 }
 

@@ -8,10 +8,10 @@ use anyhow::Result;
 use fastdesk_codec::{DecodedFrame, OpenH264Decoder, VideoDecoder};
 use fastdesk_core::{
     build_trusted_auth_token, current_unix_secs, init_tracing, load_or_create_persistent_identity,
-    local_device_name, pubkey_fingerprint, verify_device_id_matches_pubkey,
-    verify_probe_response_payload, ClientTrustStore, DeviceIdentity, HeartbeatTracker,
-    KeyringTrustStore, LatestQueue, LocalRuntimeConfig, MetricsAggregator, SessionState,
-    TrustedHost,
+    local_device_name, parse_mac_address, pubkey_fingerprint, send_wol_magic_packet,
+    verify_device_id_matches_pubkey, verify_probe_response_payload, ClientTrustStore,
+    DeviceIdentity, HeartbeatTracker, KeyringTrustStore, LatestQueue, LocalRuntimeConfig,
+    MetricsAggregator, SessionState, TrustedHost,
 };
 use fastdesk_host::ui_glue::wire_host_ui;
 use fastdesk_input::slint_key_to_vk;
@@ -265,6 +265,8 @@ fn load_trusted_host_rows(
         .into_iter()
         .map(|h| {
             let fp = pubkey_fingerprint(&h.pubkey_hex).unwrap_or_else(|_| h.device_id.clone());
+            let mac_str = h.mac_address.unwrap_or_default();
+            let has_mac = !mac_str.is_empty();
             let online = status_map.get(&h.device_id).copied().unwrap_or(false);
             let status_text = if online {
                 "Online"
@@ -278,6 +280,8 @@ fn load_trusted_host_rows(
                 name: h.name.into(),
                 fingerprint: fp.into(),
                 room_id: h.room_id.into(),
+                mac_address: mac_str.into(),
+                has_mac,
                 online,
                 status_text: status_text.into(),
             }
@@ -1278,6 +1282,7 @@ async fn run_webrtc_client_loop(
                         host_pubkey_hex,
                         room_id,
                         issued_token,
+                        host_mac,
                     } => {
                         let pubkey_matches = host_pubkey_hex
                             .trim()
@@ -1290,6 +1295,7 @@ async fn run_webrtc_client_loop(
                             } else {
                                 host_name.trim().to_string()
                             };
+                            let valid_mac = host_mac.filter(|m| parse_mac_address(m).is_ok());
                             let mut store = KeyringTrustStore::default();
                             if let Err(err) = store.store_trusted_host(TrustedHost {
                                 device_id: host_device_id.clone(),
@@ -1297,6 +1303,7 @@ async fn run_webrtc_client_loop(
                                 pubkey_hex: host_pubkey_hex,
                                 room_id,
                                 auth_token: issued_token,
+                                mac_address: valid_mac,
                             }) {
                                 tracing::warn!(session_id, event = "client_store_trusted_host_failed", error = %err, "Failed saving trusted host");
                             } else {
@@ -1316,6 +1323,30 @@ async fn run_webrtc_client_loop(
                                 event = "trust_grant_rejected_mismatch",
                                 "Ignored TrustGrant with mismatched Host pubkey or device_id"
                             );
+                        }
+                    }
+                    WireMessage::HostNetworkInfo {
+                        host_device_id,
+                        host_mac,
+                    } => {
+                        let id_matches = verify_device_id_matches_pubkey(&host_device_id, &host_pubkey_str)
+                            .unwrap_or(false);
+                        if id_matches && parse_mac_address(&host_mac).is_ok() {
+                            let mut store = KeyringTrustStore::default();
+                            if let Ok(Some(mut existing)) = store.get_trusted_host(&host_device_id) {
+                                if existing.mac_address.as_deref() != Some(host_mac.as_str()) {
+                                    existing.mac_address = Some(host_mac);
+                                    if store.store_trusted_host(existing).is_ok() {
+                                        let rows = load_trusted_host_rows(&online_cache.lock(), false);
+                                        let w = weak_window.clone();
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(win) = w.upgrade() {
+                                                set_trusted_hosts_model(&win, rows);
+                                            }
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                     WireMessage::Disconnect => {
@@ -1489,6 +1520,7 @@ fn main() -> Result<()> {
         if let Some(win) = weak_nav_client.upgrade() {
             win.set_active_page("client".into());
             win.set_error_message("".into());
+            win.set_wol_notice("".into());
             spawn_probe_trusted_hosts(
                 weak_nav_client.clone(),
                 Arc::clone(&probe_cache_nav),
@@ -1496,6 +1528,46 @@ fn main() -> Result<()> {
                 Arc::clone(&sess_nav_client),
                 sig_nav_client.clone(),
             );
+        }
+    });
+
+    let weak_wake = window.as_weak();
+    window.on_wake_trusted_requested(move |device_id| {
+        let Some(win) = weak_wake.upgrade() else {
+            return;
+        };
+        let store = KeyringTrustStore::default();
+        let Ok(Some(host)) = store.get_trusted_host(device_id.as_str()) else {
+            apply_session_state(
+                &win,
+                &SessionState::Error("Không tìm thấy thiết bị tin cậy này".into()),
+            );
+            return;
+        };
+        let Some(mac) = host.mac_address.as_deref().filter(|s| !s.trim().is_empty()) else {
+            apply_session_state(
+                &win,
+                &SessionState::Error(
+                    "Thiết bị này chưa lưu địa chỉ MAC — hãy kết nối 1 lần khi Host đang bật để tự đồng bộ MAC".into(),
+                ),
+            );
+            return;
+        };
+        match send_wol_magic_packet(mac) {
+            Ok(()) => {
+                win.set_error_message("".into());
+                win.set_wol_notice(
+                    format!(
+                        "Đã gửi gói Wake-on-LAN tới {} (MAC: {}). Chờ máy bật rồi bấm Làm mới hoặc Kết nối.",
+                        host.name, mac
+                    )
+                    .into(),
+                );
+            }
+            Err(err) => {
+                win.set_wol_notice("".into());
+                apply_session_state(&win, &SessionState::Error(format!("Wake-on-LAN lỗi: {err}")));
+            }
         }
     });
 

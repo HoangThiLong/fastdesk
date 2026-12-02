@@ -7,6 +7,7 @@ export component HostView inherits Rectangle {
     in-out property <string> pairing-code: "";
     in-out property <int> bitrate-index: 1; // 0=1500, 1=3000, 2=5000, 3=8000
     in-out property <bool> allow-control: false;
+    in-out property <bool> privacy-mode: false;
     in property <bool> host-running: false;
     in property <bool> can-go-home: true;
     in property <string> copied-hint: "";
@@ -23,6 +24,7 @@ export component HostView inherits Rectangle {
     callback regenerate-clicked();
     callback copy-code-clicked(string);
     callback allow-control-toggled(bool);
+    callback privacy-mode-toggled(bool);
     callback start-host-clicked(string, string, int, bool);
     callback stop-host-clicked();
     callback trust-decision-clicked(bool);
@@ -174,6 +176,14 @@ export component HostView inherits Rectangle {
                             checked <=> root.allow-control;
                             toggled => {
                                 root.allow-control-toggled(self.checked);
+                            }
+                        }
+
+                        CheckBox {
+                            text: "Ẩn màn hình cục bộ (Privacy Mode · Ctrl+Alt+P để tắt)";
+                            checked <=> root.privacy-mode;
+                            toggled => {
+                                root.privacy-mode-toggled(self.checked);
                             }
                         }
 

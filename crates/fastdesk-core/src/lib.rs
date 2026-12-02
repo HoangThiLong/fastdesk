@@ -2,6 +2,7 @@ pub mod auth;
 pub mod config;
 pub mod session;
 pub mod trust_store;
+pub mod wol;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -28,6 +29,10 @@ pub use session::{
 pub use trust_store::{
     load_or_create_persistent_identity, ClientTrustStore, InMemoryTrustStore, KeyringTrustStore,
     TrustStore, TrustedDevice, TrustedHost,
+};
+pub use wol::{
+    build_magic_packet, detect_primary_mac_address, format_mac_address, parse_mac_address,
+    parse_primary_mac_from_ipconfig_all, send_wol_magic_packet, send_wol_magic_packet_to,
 };
 
 /// Returns the local human-readable machine name (`COMPUTERNAME`/`HOSTNAME` fallback `"FastDesk-PC"`).

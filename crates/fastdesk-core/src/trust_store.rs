@@ -44,6 +44,8 @@ pub struct TrustedHost {
     pub pubkey_hex: String,
     pub room_id: String,
     pub auth_token: String,
+    #[serde(default)]
+    pub mac_address: Option<String>,
 }
 
 impl fmt::Debug for TrustedHost {
@@ -53,6 +55,7 @@ impl fmt::Debug for TrustedHost {
             .field("name", &self.name)
             .field("pubkey_hex", &self.pubkey_hex)
             .field("room_id", &self.room_id)
+            .field("mac_address", &self.mac_address)
             .field("auth_token", &"[REDACTED]")
             .finish()
     }
@@ -585,6 +588,7 @@ mod tests {
             pubkey_hex: host.public_key_hex(),
             room_id: "fd-abc123".into(),
             auth_token: "super-secret-token-value".into(),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
         };
         let dbg = format!("{entry:?}");
         assert!(!dbg.contains("super-secret-token-value"));
