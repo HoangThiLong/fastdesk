@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use fastdesk_protocol::{InputEvent, WireMessage};
 
-/// Default coalescing window matching a 60 Hz frame budget (16 ms).
-pub const MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
+/// Gaming-grade coalescing window (8 ms = 125 Hz pointer rate).
+pub const MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(8);
 
 /// Keepalive interval sent over `input-unreliable` to prevent NAT mapping timeouts.
 pub const INPUT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
@@ -54,7 +54,9 @@ pub fn is_file_transfer_message(msg: &WireMessage) -> bool {
 pub fn classify_wire_message_channel(msg: &WireMessage) -> InputChannelKind {
     match msg {
         WireMessage::Input(ev) => classify_input_channel(ev),
-        WireMessage::InputHeartbeat { .. } => InputChannelKind::Unreliable,
+        WireMessage::InputHeartbeat { .. } | WireMessage::AudioFrame { .. } => {
+            InputChannelKind::Unreliable
+        }
         WireMessage::Hello { .. }
         | WireMessage::HelloAck { .. }
         | WireMessage::Ping { .. }
@@ -64,6 +66,8 @@ pub fn classify_wire_message_channel(msg: &WireMessage) -> InputChannelKind {
         | WireMessage::ReliableInput { .. }
         | WireMessage::InputAck { .. }
         | WireMessage::SetBitrate { .. }
+        | WireMessage::SetVideoMode { .. }
+        | WireMessage::SetAudioEnabled { .. }
         | WireMessage::TrustGrant { .. }
         | WireMessage::HostNetworkInfo { .. }
         | WireMessage::FileOffer { .. }
@@ -262,22 +266,22 @@ mod tests {
         assert_eq!(coalescer.push(10, 20, t0), Some((10, 20)));
         assert_eq!(coalescer.coalesced_count(), 0);
 
-        // Next 9 moves within 10 ms merge into the pending slot
-        for i in 1..=9u16 {
+        // Next 6 moves within 6 ms merge into the pending slot
+        for i in 1..=6u16 {
             let now = t0 + Duration::from_millis(u64::from(i));
             assert_eq!(coalescer.push(10 + i * 10, 20 + i * 10, now), None);
         }
-        assert_eq!(coalescer.coalesced_count(), 8);
+        assert_eq!(coalescer.coalesced_count(), 5);
 
-        // Before 16 ms expires, nothing is ready
-        assert_eq!(coalescer.pop_ready(t0 + Duration::from_millis(12)), None);
+        // Before 8 ms expires, nothing is ready
+        assert_eq!(coalescer.pop_ready(t0 + Duration::from_millis(7)), None);
 
-        // At 16 ms, only the latest coordinate (100, 110) flushes
+        // At 8 ms, only the latest coordinate (70, 80) flushes
         assert_eq!(
-            coalescer.pop_ready(t0 + Duration::from_millis(16)),
-            Some((100, 110))
+            coalescer.pop_ready(t0 + Duration::from_millis(8)),
+            Some((70, 80))
         );
-        assert_eq!(coalescer.pop_ready(t0 + Duration::from_millis(32)), None);
+        assert_eq!(coalescer.pop_ready(t0 + Duration::from_millis(16)), None);
     }
 
     #[test]

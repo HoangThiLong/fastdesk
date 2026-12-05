@@ -1,6 +1,7 @@
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../themes/dark.slint";
 import { TrustedDeviceRow } from "types.slint";
-import { HomeView } from "home_view.slint";
+import { ActionBtn, NavRailItem } from "components.slint";
 import { HostView } from "host_view.slint";
 import { ClientView } from "client_view.slint";
 import { StreamView } from "stream_view.slint";
@@ -9,27 +10,33 @@ export { TrustedDeviceRow }
 
 export component MainWindow inherits Window {
     title: "FastDesk";
-    preferred-width: 1024px;
-    preferred-height: 640px;
-    min-width: 720px;
-    min-height: 480px;
+    preferred-width: 1080px;
+    preferred-height: 680px;
+    min-width: 820px;
+    min-height: 540px;
     background: Theme.bg;
 
-    // Navigation page: "home" | "host" | "client" | "stream"
-    in-out property <string> active-page: "home";
+    // Navigation page: defaults straight to "client" (no splash gate; "home" aliases to "client")
+    in-out property <string> active-page: "client";
     in-out property <bool> can-go-home: true;
 
     // Shared realtime status
     in-out property <string> status-code: "idle";
-    in-out property <string> status-label: "Chưa kết nối";
+    in-out property <string> status-label: "Sẵn sàng";
     in-out property <string> error-message: "";
     in-out property <bool> is-connecting: false;
+
+    // In-app Log Drawer state
+    in-out property <bool> logs-visible: false;
+    in-out property <string> log-text: "";
 
     // Host mode fields
     in-out property <string> host-room-id: "";
     in-out property <string> host-pairing-code: "";
-    in-out property <int> host-bitrate-index: 1;
+    in-out property <int> host-video-mode-index: 3; // 1080p60 default
+    in-out property <int> host-bitrate-index: 4;    // 12 Mbps default
     in-out property <bool> host-allow-control: false;
+    in-out property <bool> host-audio-enabled: true;
     in-out property <bool> host-privacy-mode: false;
     in-out property <bool> host-running: false;
     in-out property <string> host-copied-hint: "";
@@ -51,11 +58,13 @@ export component MainWindow inherits Window {
     in-out property <string> pairing-code: "";
     in-out property <string> host-address: "127.0.0.1:9000";
     in-out property <bool> lan-fallback: false;
+    in-out property <int> client-video-mode-index: 3; // 1080p60 default
+    in-out property <int> client-bitrate-index: 4;    // 12 Mbps default
     in-out property <[TrustedDeviceRow]> trusted-devices: [];
     in-out property <bool> is-probing-trusted: false;
     in-out property <string> wol-notice: "";
     in-out property <bool> gamepad-connected: false;
-    in-out property <string> gamepad-status-text: "Gamepad: Chưa kết nối";
+    in-out property <string> gamepad-status-text: "Tay cầm: Chưa cắm";
     in-out property <bool> uac-prompt-active: false;
 
     // StreamView fields
@@ -68,7 +77,10 @@ export component MainWindow inherits Window {
     in-out property <int> metrics-dropped: 0;
     in-out property <string> metrics-ram-text: "0.0 MB";
     in-out property <bool> has-metrics-snapshot: false;
+    in-out property <int> stream-video-width: 1920;
+    in-out property <int> stream-video-height: 1080;
     in-out property <bool> remote-control-enabled: false;
+    in-out property <bool> audio-enabled: true;
     in-out property <bool> file-transfer-visible: false;
     in-out property <bool> file-transfer-active: false;
     in-out property <bool> file-transfer-awaiting-confirm: false;
@@ -82,9 +94,14 @@ export component MainWindow inherits Window {
     callback navigate-host();
     callback navigate-client();
 
+    callback toggle-logs-requested();
+    callback copy-logs-requested();
+    callback clear-logs-requested();
+
     callback host-regenerate-requested();
     callback host-copy-code-requested(string);
     callback host-allow-control-toggled(bool);
+    callback host-audio-toggled(bool);
     callback host-privacy-mode-toggled(bool);
     callback host-open-receive-dir-requested();
     callback host-send-file-requested();
@@ -101,7 +118,9 @@ export component MainWindow inherits Window {
     callback remove-trusted-requested(string);
     callback refresh-trusted-requested();
     callback connect-lan-requested(string);
+    callback video-mode-selected(int, int);
     callback toggle-control-requested();
+    callback toggle-audio-requested();
     callback send-file-requested();
     callback respond-file-offer-requested(bool);
     callback cancel-file-transfer-requested();
@@ -113,184 +132,338 @@ export component MainWindow inherits Window {
     callback key-input(string, bool, bool, bool, bool, bool);
     callback focus-released();
 
-    if root.active-page == "home": HomeView {
+    HorizontalLayout {
         width: 100%;
         height: 100%;
-        status-code: root.status-code;
-        status-label: root.status-label;
-        error-message: root.error-message;
-        host-selected => {
-            root.navigate-host();
-        }
-        client-selected => {
-            root.navigate-client();
-        }
-    }
+        spacing: 0px;
 
-    if root.active-page == "host": HostView {
-        width: 100%;
-        height: 100%;
-        room-id <=> root.host-room-id;
-        pairing-code <=> root.host-pairing-code;
-        bitrate-index <=> root.host-bitrate-index;
-        allow-control <=> root.host-allow-control;
-        privacy-mode <=> root.host-privacy-mode;
-        host-running: root.host-running;
-        can-go-home: root.can-go-home;
-        copied-hint: root.host-copied-hint;
-        status-code: root.status-code;
-        status-label: root.status-label;
-        error-message: root.error-message;
-        host-metrics-text: root.host-metrics-text;
-        receive-dir <=> root.host-receive-dir;
-        file-transfer-status: root.host-file-status;
-        file-offer-visible: root.host-file-offer-visible;
-        file-offer-text: root.host-file-offer-text;
-        service-running: root.host-service-running;
-        service-status-text: root.host-service-status-text;
-        trust-prompt-visible: root.host-trust-prompt-visible;
-        trust-prompt-name: root.host-trust-prompt-name;
-        trust-prompt-fingerprint: root.host-trust-prompt-fingerprint;
-        trusted-clients: root.host-trusted-clients;
-        back-clicked => {
-            root.navigate-home();
-        }
-        regenerate-clicked => {
-            root.host-regenerate-requested();
-        }
-        copy-code-clicked(code) => {
-            root.host-copy-code-requested(code);
-        }
-        allow-control-toggled(checked) => {
-            root.host-allow-control-toggled(checked);
-        }
-        privacy-mode-toggled(checked) => {
-            root.host-privacy-mode-toggled(checked);
-        }
-        open-receive-dir-clicked => {
-            root.host-open-receive-dir-requested();
-        }
-        send-file-clicked => {
-            root.host-send-file-requested();
-        }
-        respond-file-offer-clicked(accepted) => {
-            root.host-respond-file-offer(accepted);
-        }
-        refresh-service-clicked => {
-            root.host-refresh-service-requested();
-        }
-        start-host-clicked(room, code, br-idx, allow) => {
-            root.host-start-requested(room, code, br-idx, allow);
-        }
-        stop-host-clicked => {
-            root.host-stop-requested();
-        }
-        trust-decision-clicked(approved) => {
-            root.host-trust-decision(approved);
-        }
-        revoke-client-clicked(dev-id) => {
-            root.host-revoke-client-requested(dev-id);
-        }
-    }
+        // StarDesk-inspired persistent Left Navigation Rail (auto-hidden when streaming fullscreen)
+        if root.active-page != "stream": Rectangle {
+            width: 204px;
+            background: Theme.rail;
 
-    if root.active-page == "client": ClientView {
-        width: 100%;
-        height: 100%;
-        room-id <=> root.room-id;
-        pairing-code <=> root.pairing-code;
-        host-address <=> root.host-address;
-        lan-fallback <=> root.lan-fallback;
-        can-go-home: root.can-go-home;
-        status-code: root.status-code;
-        status-label: root.status-label;
-        error-message: root.error-message;
-        is-connecting: root.is-connecting;
-        trusted-devices: root.trusted-devices;
-        is-probing-trusted: root.is-probing-trusted;
-        wol-notice: root.wol-notice;
-        gamepad-connected: root.gamepad-connected;
-        gamepad-status-text: root.gamepad-status-text;
-        uac-prompt-active: root.uac-prompt-active;
-        back-clicked => {
-            root.navigate-home();
-        }
-        connect-webrtc-clicked(room, code) => {
-            root.connect-webrtc-requested(room, code);
-        }
-        connect-trusted-clicked(dev-id) => {
-            root.connect-trusted-requested(dev-id);
-        }
-        wake-trusted-clicked(dev-id) => {
-            root.wake-trusted-requested(dev-id);
-        }
-        remove-trusted-clicked(dev-id) => {
-            root.remove-trusted-requested(dev-id);
-        }
-        refresh-trusted-clicked => {
-            root.refresh-trusted-requested();
-        }
-        connect-lan-clicked(addr) => {
-            root.connect-lan-requested(addr);
-        }
-    }
+            HorizontalLayout {
+                spacing: 0px;
 
-    if root.active-page == "stream": StreamView {
-        width: 100%;
-        height: 100%;
-        status-code: root.status-code;
-        status-label: root.status-label;
-        route-label: root.route-label;
-        fps: root.fps;
-        latency-ms: root.latency-ms;
-        metrics-fps: root.metrics-fps;
-        metrics-bitrate-kbps: root.metrics-bitrate-kbps;
-        metrics-rtt-ms: root.metrics-rtt-ms;
-        metrics-dropped: root.metrics-dropped;
-        metrics-ram-text: root.metrics-ram-text;
-        has-metrics-snapshot: root.has-metrics-snapshot;
-        remote-control-enabled: root.remote-control-enabled;
-        gamepad-connected: root.gamepad-connected;
-        gamepad-status-text: root.gamepad-status-text;
-        uac-prompt-active: root.uac-prompt-active;
-        file-transfer-visible: root.file-transfer-visible;
-        file-transfer-active: root.file-transfer-active;
-        file-transfer-awaiting-confirm: root.file-transfer-awaiting-confirm;
-        file-transfer-progress: root.file-transfer-progress;
-        file-transfer-label: root.file-transfer-label;
-        video-frame: root.video-frame;
-        has-frame: root.has-frame;
-        toggle-control-clicked => {
-            root.toggle-control-requested();
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    padding: 16px;
+                    spacing: 16px;
+
+                    // Brand Lockup
+                    VerticalLayout {
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Rectangle {
+                                width: 10px;
+                                height: 18px;
+                                y: 2px;
+                                border-radius: 2px;
+                                background: Theme.accent;
+                            }
+                            Text {
+                                text: "FASTDESK";
+                                font-size: 16px;
+                                font-weight: 800;
+                                color: Theme.text-primary;
+                            }
+                        }
+                        Text {
+                            text: "1080P60 · AUDIO · P2P";
+                            font-family: Theme.font-mono;
+                            font-size: 10px;
+                            color: Theme.text-muted;
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border; }
+
+                    // Primary Navigation
+                    VerticalLayout {
+                        spacing: 4px;
+                        NavRailItem {
+                            title: "Thiết bị & Kết nối";
+                            selected: root.active-page == "client" || root.active-page == "home";
+                            clicked => { root.navigate-client(); }
+                        }
+                        NavRailItem {
+                            title: "Chia sẻ máy này";
+                            badge: root.host-running ? "LIVE" : "";
+                            selected: root.active-page == "host";
+                            clicked => { root.navigate-host(); }
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    // In-app Logs Toggle Button (replaces external PowerShell window)
+                    ActionBtn {
+                        label: root.logs-visible ? "Đóng nhật ký" : "Nhật ký ứng dụng";
+                        active-toggle: root.logs-visible;
+                        btn-height: 34px;
+                        clicked => { root.toggle-logs-requested(); }
+                    }
+
+                    // Peripheral & Connection status footer
+                    Rectangle {
+                        background: Theme.surface;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 7px;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 3.5px;
+                                    y: (parent.height - self.height) / 2;
+                                    background: root.status-code == "connected" ? Theme.status-connected
+                                        : root.status-code == "connecting" ? Theme.status-connecting
+                                        : root.status-code == "error" ? Theme.status-error
+                                        : Theme.status-idle;
+                                }
+                                Text {
+                                    text: root.status-label;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            Text {
+                                text: root.gamepad-status-text;
+                                font-size: 10px;
+                                color: root.gamepad-connected ? Theme.status-connected : Theme.text-muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                // 1px vertical hairline divider
+                Rectangle {
+                    width: 1px;
+                    background: Theme.border;
+                }
+            }
         }
-        send-file-clicked => {
-            root.send-file-requested();
-        }
-        respond-file-offer-clicked(accepted) => {
-            root.respond-file-offer-requested(accepted);
-        }
-        cancel-file-transfer-clicked => {
-            root.cancel-file-transfer-requested();
-        }
-        disconnect-clicked => {
-            root.disconnect-requested();
-        }
-        pointer-moved(x, y, w, h) => {
-            root.pointer-moved(x, y, w, h);
-        }
-        pointer-button(btn, pressed, x, y, w, h) => {
-            root.pointer-button(btn, pressed, x, y, w, h);
-        }
-        pointer-cancel => {
-            root.pointer-cancel();
-        }
-        pointer-scrolled(dx, dy) => {
-            root.pointer-scrolled(dx, dy);
-        }
-        key-input(text, pressed, ctrl, shift, alt, meta) => {
-            root.key-input(text, pressed, ctrl, shift, alt, meta);
-        }
-        focus-released => {
-            root.focus-released();
+
+        // Main Content Area
+        Rectangle {
+            horizontal-stretch: 1;
+            height: 100%;
+            background: Theme.bg;
+
+            if root.active-page == "client" || root.active-page == "home": ClientView {
+                width: 100%;
+                height: 100%;
+                room-id <=> root.room-id;
+                pairing-code <=> root.pairing-code;
+                host-address <=> root.host-address;
+                lan-fallback <=> root.lan-fallback;
+                video-mode-index <=> root.client-video-mode-index;
+                bitrate-index <=> root.client-bitrate-index;
+                status-code: root.status-code;
+                status-label: root.status-label;
+                error-message: root.error-message;
+                is-connecting: root.is-connecting;
+                trusted-devices: root.trusted-devices;
+                is-probing-trusted: root.is-probing-trusted;
+                wol-notice: root.wol-notice;
+                uac-prompt-active: root.uac-prompt-active;
+                connect-webrtc-clicked(room, code) => { root.connect-webrtc-requested(room, code); }
+                connect-trusted-clicked(dev-id) => { root.connect-trusted-requested(dev-id); }
+                wake-trusted-clicked(dev-id) => { root.wake-trusted-requested(dev-id); }
+                remove-trusted-clicked(dev-id) => { root.remove-trusted-requested(dev-id); }
+                refresh-trusted-clicked => { root.refresh-trusted-requested(); }
+                connect-lan-clicked(addr) => { root.connect-lan-requested(addr); }
+                preset-changed(mode-idx, br-idx) => { root.video-mode-selected(mode-idx, br-idx); }
+            }
+
+            if root.active-page == "host": HostView {
+                width: 100%;
+                height: 100%;
+                room-id <=> root.host-room-id;
+                pairing-code <=> root.host-pairing-code;
+                video-mode-index <=> root.host-video-mode-index;
+                bitrate-index <=> root.host-bitrate-index;
+                allow-control <=> root.host-allow-control;
+                host-audio-enabled <=> root.host-audio-enabled;
+                privacy-mode <=> root.host-privacy-mode;
+                host-running: root.host-running;
+                copied-hint: root.host-copied-hint;
+                status-code: root.status-code;
+                status-label: root.status-label;
+                error-message: root.error-message;
+                host-metrics-text: root.host-metrics-text;
+                receive-dir <=> root.host-receive-dir;
+                file-transfer-status: root.host-file-status;
+                file-offer-visible: root.host-file-offer-visible;
+                file-offer-text: root.host-file-offer-text;
+                service-running: root.host-service-running;
+                service-status-text: root.host-service-status-text;
+                trust-prompt-visible: root.host-trust-prompt-visible;
+                trust-prompt-name: root.host-trust-prompt-name;
+                trust-prompt-fingerprint: root.host-trust-prompt-fingerprint;
+                trusted-clients: root.host-trusted-clients;
+                regenerate-clicked => { root.host-regenerate-requested(); }
+                copy-code-clicked(code) => { root.host-copy-code-requested(code); }
+                allow-control-toggled(allowed) => { root.host-allow-control-toggled(allowed); }
+                host-audio-toggled(en) => { root.host-audio-toggled(en); }
+                privacy-mode-toggled(en) => { root.host-privacy-mode-toggled(en); }
+                open-receive-dir-clicked => { root.host-open-receive-dir-requested(); }
+                send-file-clicked => { root.host-send-file-requested(); }
+                respond-file-offer-clicked(accepted) => { root.host-respond-file-offer(accepted); }
+                refresh-service-clicked => { root.host-refresh-service-requested(); }
+                start-host-clicked(room, code, br-idx, allow) => {
+                    root.host-start-requested(room, code, br-idx, allow);
+                }
+                stop-host-clicked => { root.host-stop-requested(); }
+                trust-decision-clicked(approved) => { root.host-trust-decision(approved); }
+                revoke-client-clicked(dev-id) => { root.host-revoke-client-requested(dev-id); }
+            }
+
+            if root.active-page == "stream": StreamView {
+                width: 100%;
+                height: 100%;
+                status-code: root.status-code;
+                status-label: root.status-label;
+                route-label: root.route-label;
+                fps: root.fps;
+                latency-ms: root.latency-ms;
+                metrics-fps: root.metrics-fps;
+                metrics-bitrate-kbps: root.metrics-bitrate-kbps;
+                metrics-rtt-ms: root.metrics-rtt-ms;
+                metrics-dropped: root.metrics-dropped;
+                metrics-ram-text: root.metrics-ram-text;
+                has-metrics-snapshot: root.has-metrics-snapshot;
+                stream-video-width: root.stream-video-width;
+                stream-video-height: root.stream-video-height;
+                video-mode-index <=> root.client-video-mode-index;
+                bitrate-index <=> root.client-bitrate-index;
+                remote-control-enabled: root.remote-control-enabled;
+                audio-enabled: root.audio-enabled;
+                gamepad-connected: root.gamepad-connected;
+                gamepad-status-text: root.gamepad-status-text;
+                uac-prompt-active: root.uac-prompt-active;
+                file-transfer-visible: root.file-transfer-visible;
+                file-transfer-active: root.file-transfer-active;
+                file-transfer-awaiting-confirm: root.file-transfer-awaiting-confirm;
+                file-transfer-progress: root.file-transfer-progress;
+                file-transfer-label: root.file-transfer-label;
+                video-frame: root.video-frame;
+                has-frame: root.has-frame;
+                toggle-control-clicked => { root.toggle-control-requested(); }
+                toggle-audio-clicked => { root.toggle-audio-requested(); }
+                toggle-logs-clicked => { root.toggle-logs-requested(); }
+                video-mode-changed(m-idx, b-idx) => { root.video-mode-selected(m-idx, b-idx); }
+                send-file-clicked => { root.send-file-requested(); }
+                respond-file-offer-clicked(accepted) => { root.respond-file-offer-requested(accepted); }
+                cancel-file-transfer-clicked => { root.cancel-file-transfer-requested(); }
+                disconnect-clicked => { root.disconnect-requested(); }
+                pointer-moved(x, y, w, h) => { root.pointer-moved(x, y, w, h); }
+                pointer-button(btn, pressed, x, y, w, h) => { root.pointer-button(btn, pressed, x, y, w, h); }
+                pointer-cancel => { root.pointer-cancel(); }
+                pointer-scrolled(dx, dy) => { root.pointer-scrolled(dx, dy); }
+                key-input(text, pressed, ctrl, shift, alt, meta) => {
+                    root.key-input(text, pressed, ctrl, shift, alt, meta);
+                }
+                focus-released => { root.focus-released(); }
+            }
+
+            // Built-in In-App Log Console Drawer (bottom slide-over panel)
+            if root.logs-visible: Rectangle {
+                x: 0px;
+                y: parent.height - self.height;
+                width: 100%;
+                height: min(parent.height * 0.46, 290px);
+                background: #080A0DF5;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                width: 6px;
+                                height: 14px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 2px;
+                                background: Theme.accent;
+                            }
+                            Text {
+                                text: "NHẬT KÝ HỆ THỐNG TRỰC TIẾP (TRACING)";
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ActionBtn {
+                                label: "Sao chép";
+                                btn-height: 26px;
+                                font-px: 11;
+                                clicked => { root.copy-logs-requested(); }
+                            }
+                            ActionBtn {
+                                label: "Xóa";
+                                btn-height: 26px;
+                                font-px: 11;
+                                clicked => { root.clear-logs-requested(); }
+                            }
+                            ActionBtn {
+                                label: "Đóng";
+                                primary: true;
+                                btn-height: 26px;
+                                font-px: 11;
+                                clicked => { root.toggle-logs-requested(); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #050608;
+                        border-radius: 5px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            VerticalLayout {
+                                padding: 10px;
+                                alignment: start;
+                                Text {
+                                    text: root.log-text == "" ? "Chưa có dòng nhật ký nào." : root.log-text;
+                                    font-family: Theme.font-mono;
+                                    font-size: 11px;
+                                    color: #C9D3E3;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

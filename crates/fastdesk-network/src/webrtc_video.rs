@@ -27,12 +27,12 @@ use crate::NetworkError;
 
 pub const DEFAULT_VIDEO_BITRATE_BPS: u32 = 3_000_000;
 pub const MIN_VIDEO_BITRATE_BPS: u32 = 1_500_000;
-pub const MAX_VIDEO_BITRATE_BPS: u32 = 8_000_000;
+pub const MAX_VIDEO_BITRATE_BPS: u32 = 20_000_000;
 pub const H264_CLOCK_RATE: u32 = 90_000;
 pub const H264_PAYLOAD_TYPE: u8 = 102;
 pub const H264_RTX_PAYLOAD_TYPE: u8 = 103;
 pub const H264_FMTP_MODE1: &str =
-    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f";
+    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42002a";
 pub const PERIODIC_SPS_PPS_INTERVAL: u32 = 30;
 
 const ANNEXB_START_CODE_4: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
@@ -969,12 +969,12 @@ mod tests {
     }
 
     #[test]
-    fn clamps_bitrate_within_1500_to_8000_kbps() {
+    fn clamps_bitrate_within_1500_to_20000_kbps() {
         assert_eq!(clamp_video_bitrate_bps(500_000), 1_500_000);
         assert_eq!(clamp_video_bitrate_bps(1_500_000), 1_500_000);
-        assert_eq!(clamp_video_bitrate_bps(3_000_000), 3_000_000);
-        assert_eq!(clamp_video_bitrate_bps(5_000_000), 5_000_000);
         assert_eq!(clamp_video_bitrate_bps(8_000_000), 8_000_000);
-        assert_eq!(clamp_video_bitrate_bps(20_000_000), 8_000_000);
+        assert_eq!(clamp_video_bitrate_bps(12_000_000), 12_000_000);
+        assert_eq!(clamp_video_bitrate_bps(20_000_000), 20_000_000);
+        assert_eq!(clamp_video_bitrate_bps(50_000_000), 20_000_000);
     }
 }

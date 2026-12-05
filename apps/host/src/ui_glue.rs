@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use fastdesk_core::{
     default_receive_dir, open_directory_in_explorer, pick_file_dialog, pubkey_fingerprint,
-    KeyringTrustStore, TrustStore,
+    KeyringTrustStore, TrustStore, VideoModePreset,
 };
 use fastdesk_network::{clamp_video_bitrate_bps, NetworkInterfaceInfo};
 use fastdesk_ui::{
@@ -113,6 +113,7 @@ pub fn wire_host_ui(
     let active_host: Arc<Mutex<Option<HostSessionHandle>>> = Arc::new(Mutex::new(None));
     let receive_dir_shared: Arc<Mutex<PathBuf>> = Arc::new(Mutex::new(default_receive_dir()));
     let privacy_desired = Arc::new(AtomicBool::new(false));
+    let host_audio_desired = Arc::new(AtomicBool::new(true));
     let session_connected = Arc::new(AtomicBool::new(false));
     let weak_esc = window.as_weak();
     let privacy_esc = Arc::clone(&privacy_desired);
@@ -128,8 +129,10 @@ pub fn wire_host_ui(
 
     window.set_host_room_id(persistent_host_room_id().into());
     window.set_host_pairing_code(generate_pairing_code().into());
-    window.set_host_bitrate_index(index_from_bitrate_kbps(3000));
+    window.set_host_video_mode_index(VideoModePreset::Fhd1080p60.to_index());
+    window.set_host_bitrate_index(index_from_bitrate_kbps(12000));
     window.set_host_allow_control(false);
+    window.set_host_audio_enabled(true);
     window.set_host_privacy_mode(false);
     window.set_host_receive_dir(receive_dir_shared.lock().display().to_string().into());
     window.set_host_file_status("".into());
@@ -251,6 +254,11 @@ pub fn wire_host_ui(
         }
     });
 
+    let audio_toggle = Arc::clone(&host_audio_desired);
+    window.on_host_audio_toggled(move |enabled| {
+        audio_toggle.store(enabled, Ordering::Relaxed);
+    });
+
     let weak_trust = window.as_weak();
     let host_trust = Arc::clone(&active_host);
     window.on_host_trust_decision(move |approved| {
@@ -283,6 +291,7 @@ pub fn wire_host_ui(
     let weak_start = window.as_weak();
     let host_start = Arc::clone(&active_host);
     let priv_start = Arc::clone(&privacy_desired);
+    let audio_start = Arc::clone(&host_audio_desired);
     let conn_start = Arc::clone(&session_connected);
     let curtain_start = Arc::clone(&curtain);
     window.on_host_start_requested(move |room_text, code_text, bitrate_idx, allow_control| {
@@ -311,6 +320,9 @@ pub fn wire_host_ui(
             prev.signal_stop();
         }
 
+        let mode_preset = VideoModePreset::from_index(win.get_host_video_mode_index());
+        audio_start.store(win.get_host_audio_enabled(), Ordering::Relaxed);
+        let audio_bg = Arc::clone(&audio_start);
         let bitrate_kbps = bitrate_kbps_from_index(bitrate_idx);
         let bitrate_bps = clamp_video_bitrate_bps(bitrate_kbps.saturating_mul(1000));
         let stop = Arc::new(AtomicBool::new(false));
@@ -502,6 +514,8 @@ pub fn wire_host_ui(
                     receive_dir: Some(recv_dir_bg),
                     file_send_rx: Some(file_send_rx),
                     file_offer_decision_rx: Some(file_offer_decision_rx),
+                    initial_video_mode: Some(mode_preset),
+                    audio_enabled_flag: Some(audio_bg),
                 })
                 .await;
 

@@ -1,175 +1,150 @@
-import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "../themes/dark.slint";
 import { TrustedDeviceRow } from "types.slint";
+import { ActionBtn, ModeChip } from "components.slint";
 
 export component ClientView inherits Rectangle {
     in-out property <string> room-id: "";
     in-out property <string> pairing-code: "";
     in-out property <string> host-address: "127.0.0.1:9000";
     in-out property <bool> lan-fallback: false;
-    in property <bool> can-go-home: true;
+    in-out property <int> video-mode-index: 3; // 0=720p30, 1=720p60, 2=1080p30, 3=1080p60
+    in-out property <int> bitrate-index: 4;    // 0=1.5M, 1=3M, 2=5M, 3=8M, 4=12M, 5=20M
     in property <string> status-code: "idle";
-    in property <string> status-label: "Chưa kết nối";
+    in property <string> status-label: "Sẵn sàng";
     in property <string> error-message: "";
     in property <bool> is-connecting: false;
     in property <[TrustedDeviceRow]> trusted-devices: [];
     in property <bool> is-probing-trusted: false;
     in property <string> wol-notice: "";
-    in property <bool> gamepad-connected: false;
-    in property <string> gamepad-status-text: "Gamepad: Chưa kết nối";
     in property <bool> uac-prompt-active: false;
 
-    callback back-clicked();
     callback connect-webrtc-clicked(string, string);
     callback connect-trusted-clicked(string);
     callback wake-trusted-clicked(string);
     callback remove-trusted-clicked(string);
     callback refresh-trusted-clicked();
     callback connect-lan-clicked(string);
+    callback preset-changed(int, int);
 
     background: Theme.bg;
 
     VerticalLayout {
-        padding: 20px;
-        spacing: 14px;
+        padding: 22px;
+        spacing: 16px;
 
-        // Top header bar
+        // Clean workspace header (no redundant hero or back button)
         HorizontalLayout {
             alignment: space-between;
             spacing: 12px;
 
-            HorizontalLayout {
-                spacing: 10px;
-                if root.can-go-home: Button {
-                    text: "← Trang chủ";
-                    enabled: !root.is-connecting;
-                    clicked => {
-                        root.back-clicked();
-                    }
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "Thiết bị & Kết nối từ xa";
+                    color: Theme.text-primary;
+                    font-size: 18px;
+                    font-weight: 700;
                 }
                 Text {
-                    text: "Kết nối tới Host";
-                    color: Theme.text-primary;
-                    font-size: 20px;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    text: "Chọn máy chủ đã ghép cặp để vào ngay 1 chạm, hoặc nhập mã phiên bên phải.";
+                    color: Theme.text-muted;
+                    font-size: 12px;
                 }
             }
 
-            Rectangle {
-                height: 26px;
-                border-radius: 13px;
-                background: root.status-code == "connected" ? Theme.status-connected
-                    : root.status-code == "connecting" ? Theme.status-connecting
-                    : root.status-code == "error" ? Theme.status-error
-                    : Theme.status-idle;
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    Text {
-                        text: root.status-label;
-                        color: #0D1117;
-                        font-size: 12px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
+            ActionBtn {
+                label: root.is-probing-trusted ? "Đang quét..." : "Làm mới danh sách";
+                enabled: !root.is-connecting && !root.is-probing-trusted;
+                btn-height: 32px;
+                clicked => {
+                    root.refresh-trusted-clicked();
                 }
             }
         }
 
-        // Main 2-column content: Trusted Devices (1-tap) | Quick Pairing Code (unknown peer)
+        if root.wol-notice != "": Rectangle {
+            background: #0E241C;
+            border-color: Theme.status-connected;
+            border-width: 1px;
+            border-radius: 6px;
+            HorizontalLayout {
+                padding: 10px;
+                Text {
+                    text: root.wol-notice;
+                    color: #6EE7B7;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if root.error-message != "": Rectangle {
+            background: #271114;
+            border-color: Theme.status-error;
+            border-width: 1px;
+            border-radius: 6px;
+            HorizontalLayout {
+                padding: 10px;
+                Text {
+                    text: root.error-message;
+                    color: #FCA5A5;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // StarDesk-style 2-zone workspace: Saved PCs list | Quick Connect + Stream Profile
         HorizontalLayout {
             vertical-stretch: 1;
             spacing: 16px;
 
-            // Left panel: Trusted Devices
+            // Left zone: Saved / Trusted Host PCs
             Rectangle {
                 horizontal-stretch: 1;
-                min-width: 310px;
+                min-width: 320px;
                 background: Theme.surface;
-                border-radius: 12px;
+                border-radius: 8px;
                 border-width: 1px;
                 border-color: Theme.border;
 
                 VerticalLayout {
-                    padding: 20px;
+                    padding: 16px;
                     spacing: 12px;
 
                     HorizontalLayout {
                         alignment: space-between;
-                        spacing: 8px;
-
                         Text {
-                            text: "Thiết bị đã tin cậy";
-                            color: Theme.text-primary;
-                            font-size: 16px;
+                            text: "MÁY CHỦ ĐÃ LƯU (" + root.trusted-devices.length + ")";
+                            color: Theme.text-secondary;
+                            font-size: 11px;
                             font-weight: 700;
                             vertical-alignment: center;
-                        }
-
-                        Button {
-                            text: root.is-probing-trusted ? "Đang kiểm tra..." : "Làm mới";
-                            enabled: !root.is-connecting && !root.is-probing-trusted;
-                            clicked => {
-                                root.refresh-trusted-clicked();
-                            }
-                        }
-                    }
-
-                    if root.wol-notice != "": Rectangle {
-                        background: #132A22;
-                        border-color: Theme.status-connected;
-                        border-width: 1px;
-                        border-radius: 8px;
-                        HorizontalLayout {
-                            padding: 10px;
-                            Text {
-                                text: root.wol-notice;
-                                color: #A7F3D0;
-                                font-size: 12px;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-
-                    if root.uac-prompt-active: Rectangle {
-                        background: #3B2606;
-                        border-color: Theme.status-connecting;
-                        border-width: 1px;
-                        border-radius: 8px;
-                        HorizontalLayout {
-                            padding: 10px;
-                            Text {
-                                text: "⚠ Host đang có UAC prompt, cần xác nhận trên máy Host";
-                                color: #FDE68A;
-                                font-size: 12px;
-                                font-weight: 600;
-                                wrap: word-wrap;
-                            }
                         }
                     }
 
                     if root.trusted-devices.length == 0: Rectangle {
                         vertical-stretch: 1;
-                        background: Theme.elevated;
-                        border-radius: 8px;
+                        border-radius: 6px;
                         border-width: 1px;
                         border-color: Theme.border;
+                        background: Theme.bg;
 
                         VerticalLayout {
-                            padding: 18px;
+                            padding: 24px;
                             alignment: center;
                             spacing: 6px;
 
                             Text {
-                                text: "Chưa có thiết bị đã tin cậy";
+                                text: "Chưa có máy chủ nào được lưu";
                                 color: Theme.text-primary;
-                                font-size: 14px;
+                                font-size: 13px;
                                 font-weight: 600;
                                 horizontal-alignment: center;
                             }
                             Text {
-                                text: "Lần đầu kết nối bằng Room ID + mã 6 số, rồi chọn \"Tin cậy\" trên Host để dùng kết nối 1 chạm ở các lần sau.";
+                                text: "Ghép cặp bằng Room ID + mã 6 số lần đầu và bấm \"Tin cậy\" trên máy chủ để lưu vào đây.";
                                 color: Theme.text-muted;
                                 font-size: 12px;
                                 wrap: word-wrap;
@@ -182,14 +157,14 @@ export component ClientView inherits Rectangle {
                         vertical-stretch: 1;
 
                         VerticalLayout {
-                            spacing: 10px;
+                            spacing: 8px;
                             alignment: start;
 
                             for dev in root.trusted-devices: Rectangle {
                                 background: Theme.elevated;
-                                border-radius: 8px;
+                                border-radius: 6px;
                                 border-width: 1px;
-                                border-color: dev.online ? #1F4E35 : Theme.border;
+                                border-color: dev.online ? #1B4D3A : Theme.border;
 
                                 VerticalLayout {
                                     padding: 12px;
@@ -202,9 +177,9 @@ export component ClientView inherits Rectangle {
                                         HorizontalLayout {
                                             spacing: 8px;
                                             Rectangle {
-                                                width: 10px;
-                                                height: 10px;
-                                                border-radius: 5px;
+                                                width: 8px;
+                                                height: 8px;
+                                                border-radius: 4px;
                                                 y: (parent.height - self.height) / 2;
                                                 background: dev.online ? Theme.status-connected : Theme.status-idle;
                                             }
@@ -217,27 +192,20 @@ export component ClientView inherits Rectangle {
                                             }
                                         }
 
-                                        Rectangle {
-                                            height: 20px;
-                                            border-radius: 10px;
-                                            background: dev.online ? #143625 : #1E242E;
-                                            HorizontalLayout {
-                                                padding-left: 8px;
-                                                padding-right: 8px;
-                                                Text {
-                                                    text: dev.status-text;
-                                                    color: dev.online ? Theme.status-connected : Theme.text-muted;
-                                                    font-size: 11px;
-                                                    font-weight: 600;
-                                                    vertical-alignment: center;
-                                                }
-                                            }
+                                        Text {
+                                            text: dev.status-text;
+                                            font-family: Theme.font-mono;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            color: dev.online ? Theme.status-connected : Theme.text-muted;
+                                            vertical-alignment: center;
                                         }
                                     }
 
                                     Text {
-                                        text: "Room: " + dev.room-id + " · ID: " + dev.fingerprint
-                                            + (dev.has-mac ? " · MAC: " + dev.mac-address : " · MAC: chưa lưu");
+                                        text: dev.room-id + "  ·  ID " + dev.fingerprint
+                                            + (dev.has-mac ? "  ·  MAC " + dev.mac-address : "");
+                                        font-family: Theme.font-mono;
                                         color: Theme.text-muted;
                                         font-size: 11px;
                                         wrap: word-wrap;
@@ -245,24 +213,28 @@ export component ClientView inherits Rectangle {
 
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        Button {
-                                            text: "Kết nối";
+                                        ActionBtn {
+                                            label: "Kết nối ngay";
                                             primary: true;
                                             horizontal-stretch: 1;
+                                            btn-height: 30px;
                                             enabled: !root.is-connecting;
                                             clicked => {
                                                 root.connect-trusted-clicked(dev.device-id);
                                             }
                                         }
-                                        Button {
-                                            text: "Đánh thức";
-                                            enabled: !root.is-connecting && dev.has-mac;
+                                        if dev.has-mac: ActionBtn {
+                                            label: "Đánh thức (WoL)";
+                                            btn-height: 30px;
+                                            enabled: !root.is-connecting;
                                             clicked => {
                                                 root.wake-trusted-clicked(dev.device-id);
                                             }
                                         }
-                                        Button {
-                                            text: "Xóa tin cậy";
+                                        ActionBtn {
+                                            label: "Gỡ";
+                                            danger: true;
+                                            btn-height: 30px;
                                             enabled: !root.is-connecting;
                                             clicked => {
                                                 root.remove-trusted-clicked(dev.device-id);
@@ -276,62 +248,75 @@ export component ClientView inherits Rectangle {
                 }
             }
 
-            // Right panel: One-time 6-digit code / LAN fallback
+            // Right zone: Quick Session Connect + Gaming Stream Preset
             Rectangle {
                 width: 340px;
                 background: Theme.surface;
-                border-radius: 12px;
+                border-radius: 8px;
                 border-width: 1px;
                 border-color: Theme.border;
 
                 VerticalLayout {
-                    padding: 20px;
+                    padding: 16px;
                     spacing: 14px;
+                    alignment: start;
 
-                    Text {
-                        text: "Kết nối bằng mã 6 số";
-                        color: Theme.text-primary;
-                        font-size: 16px;
-                        font-weight: 700;
+                    // Segmented tab: Internet P2P vs Direct LAN
+                    HorizontalLayout {
+                        spacing: 6px;
+                        ModeChip {
+                            label: "Internet (Mã phiên)";
+                            horizontal-stretch: 1;
+                            selected: !root.lan-fallback;
+                            enabled: !root.is-connecting;
+                            clicked => { root.lan-fallback = false; }
+                        }
+                        ModeChip {
+                            label: "Mạng LAN (IP:Port)";
+                            horizontal-stretch: 1;
+                            selected: root.lan-fallback;
+                            enabled: !root.is-connecting;
+                            clicked => { root.lan-fallback = true; }
+                        }
                     }
 
                     if !root.lan-fallback: VerticalLayout {
-                        spacing: 12px;
+                        spacing: 10px;
 
                         VerticalLayout {
-                            spacing: 6px;
+                            spacing: 4px;
                             Text {
-                                text: "Room ID";
-                                color: Theme.text-muted;
+                                text: "Room ID đối tác";
+                                color: Theme.text-secondary;
                                 font-size: 12px;
                             }
                             LineEdit {
                                 text <=> root.room-id;
-                                placeholder-text: "vd: fd-f4n58h";
+                                placeholder-text: "fd-xxxxxx";
                                 enabled: !root.is-connecting;
                             }
                         }
 
                         VerticalLayout {
-                            spacing: 6px;
+                            spacing: 4px;
                             Text {
-                                text: "Mã 6 số";
-                                color: Theme.text-muted;
+                                text: "Mã ghép cặp (6 chữ số)";
+                                color: Theme.text-secondary;
                                 font-size: 12px;
                             }
                             LineEdit {
                                 text <=> root.pairing-code;
-                                placeholder-text: "123456";
+                                placeholder-text: "000000";
                                 enabled: !root.is-connecting;
                             }
                         }
                     }
 
                     if root.lan-fallback: VerticalLayout {
-                        spacing: 6px;
+                        spacing: 4px;
                         Text {
-                            text: "Địa chỉ Host LAN (IP:Port)";
-                            color: Theme.text-muted;
+                            text: "Địa chỉ UDP LAN (IP:Port)";
+                            color: Theme.text-secondary;
                             font-size: 12px;
                         }
                         LineEdit {
@@ -341,27 +326,104 @@ export component ClientView inherits Rectangle {
                         }
                     }
 
-                    if root.error-message != "": Rectangle {
-                        background: #2D1519;
-                        border-color: Theme.status-error;
-                        border-width: 1px;
-                        border-radius: 8px;
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+
+                    // Pre-session Quality & Gaming FPS profile
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Cấu hình hình ảnh & chơi game";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
                         HorizontalLayout {
-                            padding: 10px;
-                            Text {
-                                text: root.error-message;
-                                color: #FCA5A5;
-                                font-size: 12px;
-                                wrap: word-wrap;
+                            spacing: 6px;
+                            ModeChip {
+                                label: "720p30";
+                                horizontal-stretch: 1;
+                                selected: root.video-mode-index == 0;
+                                clicked => {
+                                    root.video-mode-index = 0;
+                                    root.bitrate-index = 1;
+                                    root.preset-changed(0, 1);
+                                }
+                            }
+                            ModeChip {
+                                label: "720p60";
+                                horizontal-stretch: 1;
+                                selected: root.video-mode-index == 1;
+                                clicked => {
+                                    root.video-mode-index = 1;
+                                    root.bitrate-index = 2;
+                                    root.preset-changed(1, 2);
+                                }
+                            }
+                            ModeChip {
+                                label: "1080p30";
+                                horizontal-stretch: 1;
+                                selected: root.video-mode-index == 2;
+                                clicked => {
+                                    root.video-mode-index = 2;
+                                    root.bitrate-index = 3;
+                                    root.preset-changed(2, 3);
+                                }
+                            }
+                            ModeChip {
+                                label: "1080p60";
+                                horizontal-stretch: 1;
+                                selected: root.video-mode-index == 3;
+                                clicked => {
+                                    root.video-mode-index = 3;
+                                    root.bitrate-index = 4;
+                                    root.preset-changed(3, 4);
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 4px;
+                            ModeChip {
+                                label: "3M";
+                                horizontal-stretch: 1;
+                                selected: root.bitrate-index == 1;
+                                clicked => { root.bitrate-index = 1; root.preset-changed(root.video-mode-index, 1); }
+                            }
+                            ModeChip {
+                                label: "5M";
+                                horizontal-stretch: 1;
+                                selected: root.bitrate-index == 2;
+                                clicked => { root.bitrate-index = 2; root.preset-changed(root.video-mode-index, 2); }
+                            }
+                            ModeChip {
+                                label: "8M";
+                                horizontal-stretch: 1;
+                                selected: root.bitrate-index == 3;
+                                clicked => { root.bitrate-index = 3; root.preset-changed(root.video-mode-index, 3); }
+                            }
+                            ModeChip {
+                                label: "12M";
+                                horizontal-stretch: 1;
+                                selected: root.bitrate-index == 4;
+                                clicked => { root.bitrate-index = 4; root.preset-changed(root.video-mode-index, 4); }
+                            }
+                            ModeChip {
+                                label: "20M";
+                                horizontal-stretch: 1;
+                                selected: root.bitrate-index == 5;
+                                clicked => { root.bitrate-index = 5; root.preset-changed(root.video-mode-index, 5); }
                             }
                         }
                     }
 
-                    Button {
-                        text: root.is-connecting ? "Đang kết nối..." : "Kết nối";
+                    ActionBtn {
+                        label: root.is-connecting ? "Đang thiết lập phiên..." : "Bắt đầu kết nối";
                         primary: true;
                         enabled: !root.is-connecting;
-                        height: 40px;
+                        btn-height: 38px;
+                        font-px: 13;
                         clicked => {
                             if root.lan-fallback {
                                 root.connect-lan-clicked(root.host-address);
@@ -369,85 +431,6 @@ export component ClientView inherits Rectangle {
                                 root.connect-webrtc-clicked(root.room-id, root.pairing-code);
                             }
                         }
-                    }
-
-                    Rectangle {
-                        height: 22px;
-                        Text {
-                            text: root.lan-fallback
-                                ? "Quay lại kết nối WebRTC (Room ID + mã 6 số)"
-                                : "Hoặc kết nối trực tiếp LAN (IP:Port)";
-                            color: Theme.accent;
-                            font-size: 12px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        TouchArea {
-                            enabled: !root.is-connecting;
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.lan-fallback = !root.lan-fallback;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Bottom unified status bar
-        Rectangle {
-            height: 40px;
-            border-radius: 8px;
-            background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.border;
-
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                alignment: space-between;
-                spacing: 10px;
-
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: start;
-
-                    Rectangle {
-                        width: 10px;
-                        height: 10px;
-                        border-radius: 5px;
-                        y: (parent.height - self.height) / 2;
-                        background: root.status-code == "connected" ? Theme.status-connected
-                            : root.status-code == "connecting" ? Theme.status-connecting
-                            : root.status-code == "error" ? Theme.status-error
-                            : Theme.status-idle;
-                    }
-
-                    Text {
-                        text: root.error-message != "" ? root.error-message : root.status-label;
-                        color: root.status-code == "error" ? #FCA5A5 : Theme.text-primary;
-                        font-size: 13px;
-                        vertical-alignment: center;
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        y: (parent.height - self.height) / 2;
-                        background: root.gamepad-connected ? Theme.status-connected : Theme.status-idle;
-                    }
-
-                    Text {
-                        text: root.gamepad-status-text;
-                        color: root.gamepad-connected ? Theme.status-connected : Theme.text-muted;
-                        font-size: 12px;
-                        vertical-alignment: center;
                     }
                 }
             }

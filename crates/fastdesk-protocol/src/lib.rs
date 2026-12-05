@@ -127,6 +127,28 @@ pub enum WireMessage {
     SetBitrate {
         bitrate_kbps: u32,
     },
+    /// Client-requested live video mode (e.g. 1280x720@30 -> 1920x1080@60) over reliable channel.
+    SetVideoMode {
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    },
+    /// Enables or mutes Host WASAPI loopback audio streaming.
+    SetAudioEnabled {
+        enabled: bool,
+    },
+    /// Low-latency 10ms 48kHz Stereo IMA-ADPCM audio packet sent over unreliable channel.
+    AudioFrame {
+        seq: u32,
+        sample_rate: u32,
+        channels: u8,
+        pred_l: i16,
+        idx_l: u8,
+        pred_r: i16,
+        idx_r: u8,
+        data: Vec<u8>,
+    },
     /// Periodic 100ms keepalive sent over `input-unreliable` to prevent NAT timeouts
     /// and measure unreliable packet loss via `seq` gaps.
     InputHeartbeat {
@@ -377,6 +399,23 @@ mod tests {
             WireMessage::HostDesktopState {
                 uac_active: true,
                 service_elevated: true,
+            },
+            WireMessage::SetVideoMode {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_kbps: 12000,
+            },
+            WireMessage::SetAudioEnabled { enabled: true },
+            WireMessage::AudioFrame {
+                seq: 12,
+                sample_rate: 48_000,
+                channels: 2,
+                pred_l: -512,
+                idx_l: 14,
+                pred_r: 512,
+                idx_r: 15,
+                data: vec![0x3A, 0x7F, 0x12, 0x80],
             },
         ];
 

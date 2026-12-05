@@ -18,7 +18,7 @@ use fastdesk_core::{
     process_working_set_mb, pubkey_fingerprint, verify_device_id_matches_pubkey,
     verify_trusted_auth_token, AppConfig, DeviceIdentity, HeartbeatTracker, KeyringTrustStore,
     LatestQueue, LocalRuntimeConfig, PairingChallenge, PairingVerifyResult, SessionMetrics,
-    TrustStore,
+    TrustStore, VideoModePreset, WasapiLoopbackCapturer,
 };
 use fastdesk_input::{GamepadInjector, InputInjector, ViGEmBackend, Win32InputInjector};
 use fastdesk_network::{
@@ -63,6 +63,22 @@ pub enum HostUiEvent {
     Error(String),
 }
 
+/// Shared live video target allowing zero-downtime resolution, framerate, and bitrate changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicVideoTarget {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_bps: u32,
+}
+
+fn sanitize_video_dims_fps(width: u32, height: u32, fps: u32) -> (u32, u32, u32) {
+    let w = (width.clamp(640, 1920)) & !1;
+    let h = (height.clamp(360, 1080)) & !1;
+    let f = fps.clamp(15, 60);
+    (w, h, f)
+}
+
 /// Configuration for running FastDesk Host over WebRTC.
 pub struct WebRtcHostArgs {
     pub room: String,
@@ -83,6 +99,8 @@ pub struct WebRtcHostArgs {
     pub receive_dir: Option<Arc<Mutex<PathBuf>>>,
     pub file_send_rx: Option<mpsc::UnboundedReceiver<PathBuf>>,
     pub file_offer_decision_rx: Option<mpsc::UnboundedReceiver<bool>>,
+    pub initial_video_mode: Option<VideoModePreset>,
+    pub audio_enabled_flag: Option<Arc<AtomicBool>>,
 }
 
 /// Returns the deterministic personal Room ID derived from this machine's persistent `DeviceIdentity`.
@@ -109,9 +127,11 @@ struct ActiveSession {
     session_id: u64,
     stop: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
-    requested_bitrate_bps: Arc<AtomicU32>,
+    video_target: Arc<Mutex<DynamicVideoTarget>>,
+    client_audio_enabled: Arc<AtomicBool>,
     notify_send: Arc<Notify>,
     capture_thread: Option<std::thread::JoinHandle<()>>,
+    audio_thread: Option<std::thread::JoinHandle<()>>,
     sender_task: tokio::task::JoinHandle<()>,
     heartbeat: HeartbeatTracker,
     frames_sent: Arc<AtomicU64>,
@@ -123,12 +143,17 @@ impl ActiveSession {
     async fn shutdown(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.notify_send.notify_waiters();
-        if let Some(handle) = self.capture_thread.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = handle.join();
-            })
-            .await;
-        }
+        let cap_h = self.capture_thread.take();
+        let aud_h = self.audio_thread.take();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(h) = cap_h {
+                let _ = h.join();
+            }
+            if let Some(h) = aud_h {
+                let _ = h.join();
+            }
+        })
+        .await;
         self.sender_task.abort();
         let _ = self.sender_task.await;
     }
@@ -141,7 +166,8 @@ fn spawn_capture_encode_thread(
     synthetic: bool,
     stop: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
-    requested_bitrate_bps: Arc<AtomicU32>,
+    video_target: Arc<Mutex<DynamicVideoTarget>>,
+    active_fps: Arc<AtomicU32>,
     queue: Arc<LatestQueue<EncodedFrame>>,
     notify_send: Arc<Notify>,
     dropped_frames: Arc<AtomicU64>,
@@ -177,21 +203,105 @@ fn spawn_capture_encode_thread(
             }
         };
 
-        let frame_interval = Duration::from_secs_f64(1.0 / f64::from(video_cfg.fps));
-        let mut last_bgra = vec![0u8; (video_cfg.width * video_cfg.height * 4) as usize];
+        let mut frame_interval =
+            Duration::from_nanos((1_000_000_000u64 / u64::from(video_cfg.fps.max(1))).max(1));
+        let mut synth_bgra = if synthetic {
+            vec![0u8; (video_cfg.width * video_cfg.height * 4) as usize]
+        } else {
+            Vec::new()
+        };
         let mut has_first_frame = false;
-        let stride = video_cfg.width * 4;
         let start = Instant::now();
+        let mut next_deadline = start + frame_interval;
         let mut synth_idx = 0u64;
 
         while !stop.load(Ordering::Relaxed) {
-            let tick = Instant::now();
+            let mut mode_changed = false;
+            let desired = *video_target.lock();
+            let (target_w, target_h, target_fps) =
+                sanitize_video_dims_fps(desired.width, desired.height, desired.fps);
+            let target_bitrate = clamp_video_bitrate_bps(desired.bitrate_bps);
 
+            if (target_w, target_h, target_fps, target_bitrate)
+                != (
+                    video_cfg.width,
+                    video_cfg.height,
+                    video_cfg.fps,
+                    video_cfg.bitrate_bps,
+                )
+            {
+                let dims_changed = (target_w, target_h) != (video_cfg.width, video_cfg.height);
+                let mut capture_ok = true;
+                if dims_changed {
+                    if synthetic {
+                        synth_bgra.resize((target_w * target_h * 4) as usize, 0);
+                        has_first_frame = false;
+                    } else {
+                        match DxgiCapturer::new(target_w, target_h) {
+                            Ok(new_cap) => {
+                                capturer = Some(new_cap);
+                                has_first_frame = false;
+                            }
+                            Err(err) => {
+                                capture_ok = false;
+                                tracing::warn!(
+                                    session_id,
+                                    event = "capture_resize_failed",
+                                    width = target_w,
+                                    height = target_h,
+                                    error = %err,
+                                    "Failed resizing DXGI capturer"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if capture_ok {
+                    let updated_cfg = VideoConfig {
+                        width: target_w,
+                        height: target_h,
+                        fps: target_fps,
+                        bitrate_bps: target_bitrate,
+                    };
+                    match OpenH264Encoder::new(updated_cfg) {
+                        Ok(new_enc) => {
+                            encoder = new_enc;
+                            video_cfg = updated_cfg;
+                            frame_interval = Duration::from_nanos(
+                                (1_000_000_000u64 / u64::from(video_cfg.fps.max(1))).max(1),
+                            );
+                            active_fps.store(video_cfg.fps, Ordering::Relaxed);
+                            next_deadline = Instant::now() + frame_interval;
+                            mode_changed = true;
+                            tracing::info!(
+                                session_id,
+                                event = "video_mode_applied",
+                                width = video_cfg.width,
+                                height = video_cfg.height,
+                                fps = video_cfg.fps,
+                                bitrate_kbps = video_cfg.bitrate_bps / 1000,
+                                "Applied updated Host H.264 video mode"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                session_id,
+                                event = "encoder_mode_update_failed",
+                                error = %err,
+                                "Failed to reinitialize OpenH264 encoder for updated mode"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let stride = video_cfg.width * 4;
+            let wait_ms = (frame_interval.as_millis() as u32 / 2).clamp(1, 8);
             let mut updated = false;
             if let Some(cap) = capturer.as_mut() {
-                match cap.capture_next(16) {
-                    Ok(Some(frame)) => {
-                        last_bgra.copy_from_slice(&frame.data);
+                match cap.capture_next(wait_ms) {
+                    Ok(Some(_)) => {
                         has_first_frame = true;
                         updated = true;
                     }
@@ -204,12 +314,13 @@ fn spawn_capture_encode_thread(
                             "DXGI capture frame error; backing off 500ms before retry"
                         );
                         std::thread::sleep(Duration::from_millis(500));
+                        next_deadline = Instant::now() + frame_interval;
                     }
                 }
             } else {
                 let c = ((synth_idx * 9) & 0xFF) as u8;
-                let row_end = (stride as usize * 120).min(last_bgra.len());
-                for (i, px) in last_bgra[..row_end].chunks_exact_mut(4).enumerate() {
+                let row_end = (stride as usize * 120).min(synth_bgra.len());
+                for (i, px) in synth_bgra[..row_end].chunks_exact_mut(4).enumerate() {
                     px[0] = c;
                     px[1] = ((i.wrapping_add(synth_idx as usize * 3)) & 0xFF) as u8;
                     px[2] = 64;
@@ -220,63 +331,44 @@ fn spawn_capture_encode_thread(
                 updated = true;
             }
 
-            let mut bitrate_changed = false;
-            let target_bitrate_bps = requested_bitrate_bps.load(Ordering::Relaxed);
-            if target_bitrate_bps != video_cfg.bitrate_bps {
-                let mut updated_cfg = video_cfg;
-                updated_cfg.bitrate_bps = target_bitrate_bps;
-                match OpenH264Encoder::new(updated_cfg) {
-                    Ok(new_enc) => {
-                        encoder = new_enc;
-                        video_cfg = updated_cfg;
-                        bitrate_changed = true;
-                        tracing::info!(
-                            session_id,
-                            event = "encoder_bitrate_applied",
-                            bitrate_kbps = video_cfg.bitrate_bps / 1000,
-                            "Applied updated Host H.264 target bitrate"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            session_id,
-                            event = "encoder_bitrate_update_failed",
-                            bitrate_kbps = target_bitrate_bps / 1000,
-                            error = %err,
-                            "Failed to reinitialize OpenH264 encoder for new bitrate"
-                        );
-                    }
-                }
-            }
-
             let kf_req = keyframe_requested.swap(false, Ordering::Relaxed);
-            if kf_req {
+            if kf_req || mode_changed {
                 encoder.force_keyframe();
             }
 
-            if has_first_frame && (updated || kf_req || bitrate_changed) {
+            if has_first_frame && (updated || kf_req || mode_changed) {
                 let ts_us = start.elapsed().as_micros() as u64;
-                match encoder.encode_bgra(&last_bgra, stride, ts_us) {
-                    Ok(encoded) => {
-                        if queue.push_latest(encoded) {
-                            dropped_frames.fetch_add(1, Ordering::Relaxed);
+                let bgra_ref: &[u8] = if let Some(cap) = capturer.as_ref() {
+                    &cap.last_frame().data
+                } else {
+                    &synth_bgra
+                };
+                if bgra_ref.len() == (video_cfg.width * video_cfg.height * 4) as usize {
+                    match encoder.encode_bgra(bgra_ref, stride, ts_us) {
+                        Ok(encoded) => {
+                            if queue.push_latest(encoded) {
+                                dropped_frames.fetch_add(1, Ordering::Relaxed);
+                            }
+                            notify_send.notify_one();
                         }
-                        notify_send.notify_one();
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            session_id,
-                            event = "encode_error",
-                            error = %err,
-                            "OpenH264 encode failed"
-                        );
+                        Err(err) => {
+                            tracing::warn!(
+                                session_id,
+                                event = "encode_error",
+                                error = %err,
+                                "OpenH264 encode failed"
+                            );
+                        }
                     }
                 }
             }
 
-            let elapsed = tick.elapsed();
-            if elapsed < frame_interval {
-                std::thread::sleep(frame_interval - elapsed);
+            let now = Instant::now();
+            if now < next_deadline {
+                std::thread::sleep(next_deadline - now);
+                next_deadline += frame_interval;
+            } else {
+                next_deadline = now + frame_interval;
             }
         }
 
@@ -459,12 +551,18 @@ pub async fn run_host_server(
     let mut timeout_tick = tokio::time::interval(Duration::from_secs(1));
     let mut metrics_tick = tokio::time::interval(Duration::from_secs(30));
     metrics_tick.tick().await;
+    let (lan_audio_tx, mut lan_audio_rx) = mpsc::channel::<(SocketAddr, WireMessage)>(8);
 
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!(session_id = "none", event = "host_shutdown", "Ctrl+C received");
                 break;
+            }
+            Some((peer_addr, audio_msg)) = lan_audio_rx.recv() => {
+                if active.as_ref().is_some_and(|s| s.peer == peer_addr) {
+                    let _ = transport.send_control_to(peer_addr, &audio_msg).await;
+                }
             }
             Some((peer_addr, replies, _ui)) = lan_file_out_rx.recv() => {
                 for r in replies {
@@ -548,15 +646,27 @@ pub async fn run_host_server(
                             continue;
                         }
 
+                        let (init_w, init_h, init_fps) = if synthetic {
+                            (config.target_width, config.target_height, config.target_fps)
+                        } else {
+                            sanitize_video_dims_fps(width, height, fps)
+                        };
                         let video_cfg = VideoConfig {
-                            width: config.target_width,
-                            height: config.target_height,
-                            fps: config.target_fps,
+                            width: init_w,
+                            height: init_h,
+                            fps: init_fps,
                             bitrate_bps,
                         };
                         let stop = Arc::new(AtomicBool::new(false));
                         let keyframe_requested = Arc::new(AtomicBool::new(true));
-                        let requested_bitrate_bps = Arc::new(AtomicU32::new(video_cfg.bitrate_bps));
+                        let video_target = Arc::new(Mutex::new(DynamicVideoTarget {
+                            width: video_cfg.width,
+                            height: video_cfg.height,
+                            fps: video_cfg.fps,
+                            bitrate_bps: video_cfg.bitrate_bps,
+                        }));
+                        let active_fps = Arc::new(AtomicU32::new(video_cfg.fps));
+                        let client_audio_enabled = Arc::new(AtomicBool::new(true));
                         let queue = LatestQueue::<EncodedFrame>::new(2);
                         let notify_send = Arc::new(Notify::new());
                         let frames_sent = Arc::new(AtomicU64::new(0));
@@ -569,11 +679,38 @@ pub async fn run_host_server(
                             synthetic,
                             Arc::clone(&stop),
                             Arc::clone(&keyframe_requested),
-                            Arc::clone(&requested_bitrate_bps),
+                            Arc::clone(&video_target),
+                            Arc::clone(&active_fps),
                             Arc::clone(&queue),
                             Arc::clone(&notify_send),
                             Arc::clone(&dropped_frames),
                         );
+
+                        let audio_thread = if synthetic {
+                            None
+                        } else {
+                            let aud_tx = lan_audio_tx.clone();
+                            let peer_for_aud = from;
+                            Some(WasapiLoopbackCapturer::spawn(
+                                Arc::clone(&stop),
+                                Arc::clone(&client_audio_enabled),
+                                move |chunk| {
+                                    let _ = aud_tx.try_send((
+                                        peer_for_aud,
+                                        WireMessage::AudioFrame {
+                                            seq: chunk.seq,
+                                            sample_rate: chunk.sample_rate,
+                                            channels: chunk.channels,
+                                            pred_l: chunk.pred_l,
+                                            idx_l: chunk.idx_l,
+                                            pred_r: chunk.pred_r,
+                                            idx_r: chunk.idx_r,
+                                            data: chunk.data,
+                                        },
+                                    ));
+                                },
+                            ))
+                        };
 
                         let tx_transport = Arc::clone(&transport);
                         let stop_send = Arc::clone(&stop);
@@ -621,9 +758,11 @@ pub async fn run_host_server(
                             session_id,
                             stop,
                             keyframe_requested,
-                            requested_bitrate_bps,
+                            video_target,
+                            client_audio_enabled,
                             notify_send,
                             capture_thread: Some(capture_thread),
+                            audio_thread,
                             sender_task,
                             heartbeat: HeartbeatTracker::new(Duration::from_secs(6)),
                             frames_sent,
@@ -649,7 +788,31 @@ pub async fn run_host_server(
                         if let Some(sess) = active.as_mut().filter(|s| s.peer == from) {
                             sess.heartbeat.mark_rx();
                             let clamped = clamp_video_bitrate_bps(bitrate_kbps.saturating_mul(1000));
-                            sess.requested_bitrate_bps.store(clamped, Ordering::Relaxed);
+                            sess.video_target.lock().bitrate_bps = clamped;
+                        }
+                    }
+                    WireMessage::SetVideoMode {
+                        width,
+                        height,
+                        fps,
+                        bitrate_kbps,
+                    } => {
+                        if let Some(sess) = active.as_mut().filter(|s| s.peer == from) {
+                            sess.heartbeat.mark_rx();
+                            let (w, h, f) = sanitize_video_dims_fps(width, height, fps);
+                            let clamped = clamp_video_bitrate_bps(bitrate_kbps.saturating_mul(1000));
+                            *sess.video_target.lock() = DynamicVideoTarget {
+                                width: w,
+                                height: h,
+                                fps: f,
+                                bitrate_bps: clamped,
+                            };
+                        }
+                    }
+                    WireMessage::SetAudioEnabled { enabled } => {
+                        if let Some(sess) = active.as_mut().filter(|s| s.peer == from) {
+                            sess.heartbeat.mark_rx();
+                            sess.client_audio_enabled.store(enabled, Ordering::Relaxed);
                         }
                     }
                     WireMessage::Input(ev) => {
@@ -759,6 +922,10 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
         .enable_input_flag
         .clone()
         .unwrap_or_else(|| Arc::new(AtomicBool::new(args.enable_input)));
+    let host_audio_flag = args
+        .audio_enabled_flag
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
     let event_tx = args.event_tx.clone();
 
     let mut runtime_cfg = match LocalRuntimeConfig::load(None) {
@@ -1249,17 +1416,32 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
         let (file_out_tx, mut file_out_rx) =
             mpsc::unbounded_channel::<(Vec<WireMessage>, Option<FileTransferUiUpdate>)>();
         let config = AppConfig::default();
+        let (init_w, init_h, init_fps) = if args.synthetic {
+            (config.target_width, config.target_height, config.target_fps)
+        } else if let Some(preset) = args.initial_video_mode {
+            preset.dimensions_fps()
+        } else {
+            (config.target_width, config.target_height, config.target_fps)
+        };
         let video_cfg = VideoConfig {
-            width: config.target_width,
-            height: config.target_height,
-            fps: config.target_fps,
+            width: init_w,
+            height: init_h,
+            fps: init_fps,
             bitrate_bps: args.bitrate_bps,
         };
 
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe_requested = video_sender.keyframe_requested_handle();
         keyframe_requested.store(true, Ordering::Release);
-        let requested_bitrate_bps = Arc::new(AtomicU32::new(video_cfg.bitrate_bps));
+        let video_target = Arc::new(Mutex::new(DynamicVideoTarget {
+            width: video_cfg.width,
+            height: video_cfg.height,
+            fps: video_cfg.fps,
+            bitrate_bps: video_cfg.bitrate_bps,
+        }));
+        let active_fps = Arc::new(AtomicU32::new(video_cfg.fps));
+        let client_audio_enabled = Arc::new(AtomicBool::new(true));
+        let (audio_tx, mut audio_rx) = mpsc::channel::<WireMessage>(8);
         let queue = LatestQueue::<EncodedFrame>::new(2);
         let notify_send = Arc::new(Notify::new());
         let frames_sent = Arc::new(AtomicU64::new(0));
@@ -1272,11 +1454,38 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
             args.synthetic,
             Arc::clone(&stop),
             Arc::clone(&keyframe_requested),
-            Arc::clone(&requested_bitrate_bps),
+            Arc::clone(&video_target),
+            Arc::clone(&active_fps),
             Arc::clone(&queue),
             Arc::clone(&notify_send),
             Arc::clone(&dropped_frames),
         );
+
+        let audio_thread = if args.synthetic {
+            None
+        } else {
+            let host_aud = Arc::clone(&host_audio_flag);
+            let client_aud = Arc::clone(&client_audio_enabled);
+            Some(WasapiLoopbackCapturer::spawn(
+                Arc::clone(&stop),
+                Arc::clone(&host_aud),
+                move |chunk| {
+                    if !client_aud.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = audio_tx.try_send(WireMessage::AudioFrame {
+                        seq: chunk.seq,
+                        sample_rate: chunk.sample_rate,
+                        channels: chunk.channels,
+                        pred_l: chunk.pred_l,
+                        idx_l: chunk.idx_l,
+                        pred_r: chunk.pred_r,
+                        idx_r: chunk.idx_r,
+                        data: chunk.data,
+                    });
+                },
+            ))
+        };
 
         let sender_task = {
             let stop_send = Arc::clone(&stop);
@@ -1284,8 +1493,8 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
             let queue_send = Arc::clone(&queue);
             let frames_cnt = Arc::clone(&frames_sent);
             let bytes_cnt = Arc::clone(&bytes_sent);
+            let fps_ref = Arc::clone(&active_fps);
             let vs = Arc::clone(&video_sender);
-            let frame_dur = Duration::from_millis((1000 / u64::from(video_cfg.fps.max(1))).max(1));
             tokio::spawn(async move {
                 while !stop_send.load(Ordering::Relaxed) {
                     tokio::select! {
@@ -1293,6 +1502,9 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                     }
                     while let Some(frame) = queue_send.pop() {
+                        let fps_now = fps_ref.load(Ordering::Relaxed).max(1);
+                        let frame_dur =
+                            Duration::from_micros((1_000_000 / u64::from(fps_now)).max(1));
                         match vs
                             .send_h264_frame(
                                 &frame.data,
@@ -1325,8 +1537,11 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
             session_id,
             event = "webrtc_session_started",
             route = %route.display_summary(),
+            width = video_cfg.width,
+            height = video_cfg.height,
+            fps = video_cfg.fps,
             bitrate_kbps = args.bitrate_bps / 1000,
-            "WebRTC Host streaming H.264 720p30"
+            "WebRTC Host streaming H.264 + WASAPI Audio"
         );
 
         let mut heartbeat = HeartbeatTracker::new(Duration::from_secs(6));
@@ -1502,6 +1717,9 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
                         });
                     }
                 }
+                Some(audio_msg) = audio_rx.recv() => {
+                    let _ = transport.send_control(&audio_msg).await;
+                }
                 Some((msgs, ui_opt)) = file_out_rx.recv() => {
                     if let Some(ui) = ui_opt {
                         if ui.awaiting_confirm {
@@ -1535,13 +1753,51 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
                             heartbeat.mark_rx();
                             let clamped =
                                 clamp_video_bitrate_bps(bitrate_kbps.saturating_mul(1000));
-                            requested_bitrate_bps.store(clamped, Ordering::Relaxed);
+                            video_target.lock().bitrate_bps = clamped;
                             tracing::info!(
                                 session_id,
                                 event = "client_bitrate_requested",
                                 bitrate_kbps = clamped / 1000,
                                 "Client requested WebRTC video bitrate"
                             );
+                        }
+                        WireMessage::SetVideoMode {
+                            width,
+                            height,
+                            fps,
+                            bitrate_kbps,
+                        } => {
+                            heartbeat.mark_rx();
+                            let (w, h, f) = if args.synthetic {
+                                (
+                                    config.target_width,
+                                    config.target_height,
+                                    fps.clamp(15, 60),
+                                )
+                            } else {
+                                sanitize_video_dims_fps(width, height, fps)
+                            };
+                            let clamped =
+                                clamp_video_bitrate_bps(bitrate_kbps.saturating_mul(1000));
+                            *video_target.lock() = DynamicVideoTarget {
+                                width: w,
+                                height: h,
+                                fps: f,
+                                bitrate_bps: clamped,
+                            };
+                            tracing::info!(
+                                session_id,
+                                event = "client_video_mode_requested",
+                                width = w,
+                                height = h,
+                                fps = f,
+                                bitrate_kbps = clamped / 1000,
+                                "Client requested WebRTC video mode"
+                            );
+                        }
+                        WireMessage::SetAudioEnabled { enabled } => {
+                            heartbeat.mark_rx();
+                            client_audio_enabled.store(enabled, Ordering::Relaxed);
                         }
                         WireMessage::Input(ev) => {
                             heartbeat.mark_rx();
@@ -1621,6 +1877,9 @@ pub async fn run_host_webrtc(mut args: WebRtcHostArgs) -> Result<()> {
         notify_send.notify_waiters();
         let _ = tokio::task::spawn_blocking(move || {
             let _ = capture_thread.join();
+            if let Some(aud_h) = audio_thread {
+                let _ = aud_h.join();
+            }
         })
         .await;
         sender_task.abort();

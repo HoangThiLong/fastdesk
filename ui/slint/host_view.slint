@@ -1,18 +1,20 @@
-import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "../themes/dark.slint";
 import { TrustedDeviceRow } from "types.slint";
+import { ActionBtn, ModeChip } from "components.slint";
 
 export component HostView inherits Rectangle {
     in-out property <string> room-id: "";
     in-out property <string> pairing-code: "";
-    in-out property <int> bitrate-index: 1; // 0=1500, 1=3000, 2=5000, 3=8000
+    in-out property <int> video-mode-index: 3; // 0=720p30, 1=720p60, 2=1080p30, 3=1080p60
+    in-out property <int> bitrate-index: 4;    // 0=1500..5=20000
     in-out property <bool> allow-control: false;
+    in-out property <bool> host-audio-enabled: true;
     in-out property <bool> privacy-mode: false;
     in property <bool> host-running: false;
-    in property <bool> can-go-home: true;
     in property <string> copied-hint: "";
     in property <string> status-code: "idle";
-    in property <string> status-label: "Chưa kết nối";
+    in property <string> status-label: "Đang dừng";
     in property <string> error-message: "";
     in property <string> host-metrics-text: "";
     in-out property <string> receive-dir: "";
@@ -26,10 +28,10 @@ export component HostView inherits Rectangle {
     in property <string> trust-prompt-fingerprint: "";
     in property <[TrustedDeviceRow]> trusted-clients: [];
 
-    callback back-clicked();
     callback regenerate-clicked();
     callback copy-code-clicked(string);
     callback allow-control-toggled(bool);
+    callback host-audio-toggled(bool);
     callback privacy-mode-toggled(bool);
     callback open-receive-dir-clicked();
     callback send-file-clicked();
@@ -43,454 +45,554 @@ export component HostView inherits Rectangle {
     background: Theme.bg;
 
     VerticalLayout {
-        padding: 24px;
+        padding: 22px;
         spacing: 16px;
 
-        VerticalLayout {
-            vertical-stretch: 1;
-            alignment: center;
+        // Workspace header
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 12px;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "Chia sẻ máy tính này (Host)";
+                    color: Theme.text-primary;
+                    font-size: 18px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Phát hình ảnh H.264 tới 1080p60 kèm âm thanh hệ thống WASAPI cho thiết bị điều khiển.";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                }
+            }
+
+            Rectangle {
+                height: 28px;
+                min-width: stxt.preferred-width + 20px;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: root.status-code == "connected" ? Theme.status-connected
+                    : root.status-code == "connecting" ? Theme.status-connecting
+                    : root.status-code == "error" ? Theme.status-error
+                    : Theme.border;
+                background: root.status-code == "connected" ? #0E261D
+                    : root.status-code == "connecting" ? #291D09
+                    : root.status-code == "error" ? #2A1215
+                    : Theme.surface;
+                stxt := Text {
+                    text: root.status-label;
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: root.status-code == "connected" ? Theme.status-connected
+                        : root.status-code == "connecting" ? Theme.status-connecting
+                        : root.status-code == "error" ? #FCA5A5
+                        : Theme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        if root.error-message != "": Rectangle {
+            background: #271114;
+            border-color: Theme.status-error;
+            border-width: 1px;
+            border-radius: 6px;
+            HorizontalLayout {
+                padding: 10px;
+                Text {
+                    text: root.error-message;
+                    color: #FCA5A5;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if root.trust-prompt-visible: Rectangle {
+            background: Theme.accent-soft;
+            border-color: Theme.accent;
+            border-width: 1px;
+            border-radius: 6px;
 
             HorizontalLayout {
-                alignment: center;
-                spacing: 16px;
+                padding: 12px;
+                spacing: 12px;
+                alignment: space-between;
 
-                Rectangle {
-                    width: 480px;
-                    background: Theme.surface;
-                    border-radius: 12px;
-                    border-width: 1px;
-                    border-color: Theme.border;
-
-                    VerticalLayout {
-                        padding: 28px;
-                        spacing: 16px;
-
-                        HorizontalLayout {
-                            alignment: space-between;
-                            spacing: 12px;
-
-                            HorizontalLayout {
-                                spacing: 10px;
-                                if root.can-go-home: Button {
-                                    text: "← Trang chủ";
-                                    enabled: !root.host-running;
-                                    clicked => {
-                                        root.back-clicked();
-                                    }
-                                }
-                                Text {
-                                    text: "Làm Host";
-                                    color: Theme.text-primary;
-                                    font-size: 22px;
-                                    font-weight: 700;
-                                    vertical-alignment: center;
-                                }
-                            }
-
-                            Rectangle {
-                                height: 26px;
-                                border-radius: 13px;
-                                background: root.status-code == "connected" ? Theme.status-connected
-                                    : root.status-code == "connecting" ? Theme.status-connecting
-                                    : root.status-code == "error" ? Theme.status-error
-                                    : Theme.status-idle;
-                                HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    Text {
-                                        text: root.status-label;
-                                        color: #0D1117;
-                                        font-size: 12px;
-                                        font-weight: 700;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-
-                        VerticalLayout {
-                            spacing: 6px;
-                            Text {
-                                text: "Room ID";
-                                color: Theme.text-muted;
-                                font-size: 12px;
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    text <=> root.room-id;
-                                    enabled: !root.host-running;
-                                }
-                                Button {
-                                    text: "Tạo mới";
-                                    enabled: !root.host-running;
-                                    clicked => {
-                                        root.regenerate-clicked();
-                                    }
-                                }
-                            }
-                        }
-
-                        VerticalLayout {
-                            spacing: 6px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text {
-                                    text: "Mã 6 số";
-                                    color: Theme.text-muted;
-                                    font-size: 12px;
-                                }
-                                if root.copied-hint != "": Text {
-                                    text: root.copied-hint;
-                                    color: Theme.status-connected;
-                                    font-size: 12px;
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    text <=> root.pairing-code;
-                                    enabled: !root.host-running;
-                                }
-                                Button {
-                                    text: "Sao chép";
-                                    clicked => {
-                                        root.copy-code-clicked(root.pairing-code);
-                                    }
-                                }
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: 16px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 6px;
-                                Text {
-                                    text: "Bitrate video (kbps)";
-                                    color: Theme.text-muted;
-                                    font-size: 12px;
-                                }
-                                ComboBox {
-                                    model: ["1500 kbps", "3000 kbps", "5000 kbps", "8000 kbps"];
-                                    current-index <=> root.bitrate-index;
-                                    enabled: !root.host-running;
-                                }
-                            }
-                        }
-
-                        CheckBox {
-                            text: "Cho phép điều khiển (chuột, phím & gamepad)";
-                            checked <=> root.allow-control;
-                            toggled => {
-                                root.allow-control-toggled(self.checked);
-                            }
-                        }
-
-                        CheckBox {
-                            text: "Ẩn màn hình cục bộ (Privacy Mode · Ctrl+Alt+P để tắt)";
-                            checked <=> root.privacy-mode;
-                            toggled => {
-                                root.privacy-mode-toggled(self.checked);
-                            }
-                        }
-
-                        VerticalLayout {
-                            spacing: 6px;
-                            Text {
-                                text: "Thư mục nhận file (khi Client gửi file)";
-                                color: Theme.text-muted;
-                                font-size: 12px;
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    text <=> root.receive-dir;
-                                    placeholder-text: "Downloads\\FastDesk";
-                                }
-                                Button {
-                                    text: "Mở";
-                                    clicked => {
-                                        root.open-receive-dir-clicked();
-                                    }
-                                }
-                                Button {
-                                    text: "Gửi file";
-                                    enabled: root.host-running && root.status-code == "connected";
-                                    clicked => {
-                                        root.send-file-clicked();
-                                    }
-                                }
-                            }
-                            if root.file-transfer-status != "": Text {
-                                text: root.file-transfer-status;
-                                color: Theme.status-connected;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                            if root.file-offer-visible: Rectangle {
-                                background: #132238;
-                                border-color: Theme.accent;
-                                border-width: 1px;
-                                border-radius: 8px;
-                                HorizontalLayout {
-                                    padding: 8px;
-                                    spacing: 8px;
-                                    Text {
-                                        text: root.file-offer-text;
-                                        color: Theme.text-primary;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                        wrap: word-wrap;
-                                    }
-                                    Button {
-                                        text: "Chấp nhận";
-                                        primary: true;
-                                        clicked => {
-                                            root.respond-file-offer-clicked(true);
-                                        }
-                                    }
-                                    Button {
-                                        text: "Từ chối";
-                                        clicked => {
-                                            root.respond-file-offer-clicked(false);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Windows Service status bar (Admin / UAC support)
-                        Rectangle {
-                            background: root.service-running ? #132A22 : Theme.elevated;
-                            border-color: root.service-running ? Theme.status-connected : Theme.border;
-                            border-width: 1px;
-                            border-radius: 8px;
-
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                padding-top: 6px;
-                                padding-bottom: 6px;
-                                alignment: space-between;
-                                spacing: 8px;
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Rectangle {
-                                        width: 8px;
-                                        height: 8px;
-                                        border-radius: 4px;
-                                        y: (parent.height - self.height) / 2;
-                                        background: root.service-running ? Theme.status-connected : Theme.status-connecting;
-                                    }
-                                    Text {
-                                        text: root.service-status-text;
-                                        color: root.service-running ? #A7F3D0 : Theme.text-primary;
-                                        font-size: 11px;
-                                        wrap: word-wrap;
-                                        vertical-alignment: center;
-                                    }
-                                }
-
-                                Button {
-                                    text: "Kiểm tra";
-                                    clicked => {
-                                        root.refresh-service-clicked();
-                                    }
-                                }
-                            }
-                        }
-
-                        if root.error-message != "": Rectangle {
-                            background: #2D1519;
-                            border-color: Theme.status-error;
-                            border-width: 1px;
-                            border-radius: 8px;
-                            HorizontalLayout {
-                                padding: 10px;
-                                Text {
-                                    text: root.error-message;
-                                    color: #FCA5A5;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-
-                        if root.host-metrics-text != "": Text {
-                            text: root.host-metrics-text;
-                            color: Theme.accent;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                        }
-
-                        if !root.host-running: Button {
-                            text: "Bắt đầu chờ kết nối";
-                            primary: true;
-                            height: 42px;
-                            clicked => {
-                                root.start-host-clicked(
-                                    root.room-id,
-                                    root.pairing-code,
-                                    root.bitrate-index,
-                                    root.allow-control
-                                );
-                            }
-                        }
-
-                        if root.host-running: Button {
-                            text: "Dừng Host";
-                            height: 42px;
-                            clicked => {
-                                root.stop-host-clicked();
-                            }
-                        }
-
-                        if root.trust-prompt-visible: Rectangle {
-                            background: #132238;
-                            border-color: Theme.accent;
-                            border-width: 1px;
-                            border-radius: 10px;
-
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 8px;
-
-                                Text {
-                                    text: "Tin cậy thiết bị này?";
-                                    color: Theme.text-primary;
-                                    font-size: 14px;
-                                    font-weight: 700;
-                                }
-                                Text {
-                                    text: root.trust-prompt-name + " · ID: " + root.trust-prompt-fingerprint;
-                                    color: Theme.accent;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                                Text {
-                                    text: "Nếu đồng ý, thiết bị này sẽ được phép kết nối lại 1 chạm vào lần sau mà không cần mã 6 số.";
-                                    color: Theme.text-muted;
-                                    font-size: 11px;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Button {
-                                        text: "Tin cậy";
-                                        primary: true;
-                                        horizontal-stretch: 1;
-                                        clicked => {
-                                            root.trust-decision-clicked(true);
-                                        }
-                                    }
-                                    Button {
-                                        text: "Chỉ lần này";
-                                        clicked => {
-                                            root.trust-decision-clicked(false);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+                    Text {
+                        text: "Yêu cầu ghi nhớ thiết bị tin cậy: " + root.trust-prompt-name;
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "ID khóa: " + root.trust-prompt-fingerprint + " · Cho phép kết nối 1 chạm ở các phiên sau?";
+                        font-family: Theme.font-mono;
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        wrap: word-wrap;
                     }
                 }
 
-                if root.trusted-clients.length > 0: Rectangle {
-                    width: 280px;
-                    background: Theme.surface;
-                    border-radius: 12px;
-                    border-width: 1px;
-                    border-color: Theme.border;
-
-                    VerticalLayout {
-                        padding: 20px;
-                        spacing: 12px;
-
-                        Text {
-                            text: "Client đã tin cậy";
-                            color: Theme.text-primary;
-                            font-size: 16px;
-                            font-weight: 700;
-                        }
-
-                        ScrollView {
-                            vertical-stretch: 1;
-                            VerticalLayout {
-                                spacing: 8px;
-                                alignment: start;
-
-                                for dev in root.trusted-clients: Rectangle {
-                                    background: Theme.elevated;
-                                    border-radius: 8px;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-
-                                    VerticalLayout {
-                                        padding: 10px;
-                                        spacing: 6px;
-
-                                        Text {
-                                            text: dev.name;
-                                            color: Theme.text-primary;
-                                            font-size: 13px;
-                                            font-weight: 700;
-                                        }
-                                        Text {
-                                            text: "ID: " + dev.fingerprint;
-                                            color: Theme.text-muted;
-                                            font-size: 11px;
-                                        }
-                                        Button {
-                                            text: "Xóa tin cậy";
-                                            clicked => {
-                                                root.revoke-client-clicked(dev.device-id);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionBtn {
+                        label: "Tin cậy";
+                        primary: true;
+                        clicked => { root.trust-decision-clicked(true); }
+                    }
+                    ActionBtn {
+                        label: "Chỉ phiên này";
+                        clicked => { root.trust-decision-clicked(false); }
                     }
                 }
             }
         }
 
-        // Bottom unified status bar
-        Rectangle {
-            height: 40px;
-            border-radius: 8px;
-            background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.border;
+        // Two balanced workspace columns
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 16px;
 
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                spacing: 10px;
-                alignment: start;
+            // Left column: Credentials + Stream / Gaming Config + Start/Stop
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 360px;
+                background: Theme.surface;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.border;
 
-                Rectangle {
-                    width: 10px;
-                    height: 10px;
-                    border-radius: 5px;
-                    y: (parent.height - self.height) / 2;
-                    background: root.status-code == "connected" ? Theme.status-connected
-                        : root.status-code == "connecting" ? Theme.status-connecting
-                        : root.status-code == "error" ? Theme.status-error
-                        : Theme.status-idle;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 14px;
+                    alignment: start;
+
+                    // Credentials block
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text {
+                                text: "ROOM ID";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                font-weight: 700;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.room-id;
+                                    enabled: !root.host-running;
+                                }
+                                ActionBtn {
+                                    label: "Đổi mã";
+                                    enabled: !root.host-running;
+                                    clicked => { root.regenerate-clicked(); }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            width: 190px;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "MÃ 6 SỐ";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                }
+                                if root.copied-hint != "": Text {
+                                    text: root.copied-hint;
+                                    color: Theme.status-connected;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.pairing-code;
+                                    enabled: !root.host-running;
+                                }
+                                ActionBtn {
+                                    label: "Chép";
+                                    clicked => { root.copy-code-clicked(root.pairing-code); }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border; }
+
+                    // Resolution & FPS presets
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Độ phân giải & tốc độ khung hình mặc định";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ModeChip {
+                                label: "720p · 30";
+                                horizontal-stretch: 1;
+                                selected: root.video-mode-index == 0;
+                                enabled: !root.host-running;
+                                clicked => { root.video-mode-index = 0; root.bitrate-index = 1; }
+                            }
+                            ModeChip {
+                                label: "720p · 60";
+                                horizontal-stretch: 1;
+                                selected: root.video-mode-index == 1;
+                                enabled: !root.host-running;
+                                clicked => { root.video-mode-index = 1; root.bitrate-index = 2; }
+                            }
+                            ModeChip {
+                                label: "1080p · 30";
+                                horizontal-stretch: 1;
+                                selected: root.video-mode-index == 2;
+                                enabled: !root.host-running;
+                                clicked => { root.video-mode-index = 2; root.bitrate-index = 3; }
+                            }
+                            ModeChip {
+                                label: "1080p · 60 Game";
+                                horizontal-stretch: 1;
+                                selected: root.video-mode-index == 3;
+                                enabled: !root.host-running;
+                                clicked => { root.video-mode-index = 3; root.bitrate-index = 4; }
+                            }
+                        }
+                    }
+
+                    // Bitrate presets up to 20 Mbps
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Băng thông mục tiêu (Client có thể đổi trực tiếp trong phiên)";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ModeChip {
+                                label: "1.5 Mbps";
+                                horizontal-stretch: 1;
+                                selected: root.bitrate-index == 0;
+                                enabled: !root.host-running;
+                                clicked => { root.bitrate-index = 0; }
+                            }
+                            ModeChip {
+                                label: "3 Mbps";
+                                horizontal-stretch: 1;
+                                selected: root.bitrate-index == 1;
+                                enabled: !root.host-running;
+                                clicked => { root.bitrate-index = 1; }
+                            }
+                            ModeChip {
+                                label: "5 Mbps";
+                                horizontal-stretch: 1;
+                                selected: root.bitrate-index == 2;
+                                enabled: !root.host-running;
+                                clicked => { root.bitrate-index = 2; }
+                            }
+                            ModeChip {
+                                label: "8 Mbps";
+                                horizontal-stretch: 1;
+                                selected: root.bitrate-index == 3;
+                                enabled: !root.host-running;
+                                clicked => { root.bitrate-index = 3; }
+                            }
+                            ModeChip {
+                                label: "12 Mbps";
+                                horizontal-stretch: 1;
+                                selected: root.bitrate-index == 4;
+                                enabled: !root.host-running;
+                                clicked => { root.bitrate-index = 4; }
+                            }
+                            ModeChip {
+                                label: "20 Mbps";
+                                horizontal-stretch: 1;
+                                selected: root.bitrate-index == 5;
+                                enabled: !root.host-running;
+                                clicked => { root.bitrate-index = 5; }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border; }
+
+                    // Session permissions
+                    VerticalLayout {
+                        spacing: 8px;
+                        CheckBox {
+                            text: "Cho phép điều khiển từ xa (chuột, phím & tay cầm Xbox/PS)";
+                            checked <=> root.allow-control;
+                            toggled => { root.allow-control-toggled(self.checked); }
+                        }
+                        CheckBox {
+                            text: "Truyền âm thanh hệ thống & game (WASAPI 48 kHz Stereo)";
+                            checked <=> root.host-audio-enabled;
+                            toggled => { root.host-audio-toggled(self.checked); }
+                        }
+                        CheckBox {
+                            text: "Ẩn màn hình vật lý khi đang kết nối (Ctrl+Alt+P để mở lại)";
+                            checked <=> root.privacy-mode;
+                            toggled => { root.privacy-mode-toggled(self.checked); }
+                        }
+                    }
+
+                    if root.host-metrics-text != "": Rectangle {
+                        background: Theme.bg;
+                        border-radius: 5px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        HorizontalLayout {
+                            padding: 8px;
+                            Text {
+                                text: root.host-metrics-text;
+                                font-family: Theme.font-mono;
+                                color: Theme.accent-hover;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if !root.host-running: ActionBtn {
+                        label: "Bắt đầu phát & chờ kết nối";
+                        primary: true;
+                        btn-height: 40px;
+                        font-px: 13;
+                        clicked => {
+                            root.start-host-clicked(
+                                root.room-id,
+                                root.pairing-code,
+                                root.bitrate-index,
+                                root.allow-control
+                            );
+                        }
+                    }
+
+                    if root.host-running: ActionBtn {
+                        label: "Dừng phiên Host";
+                        danger: true;
+                        btn-height: 40px;
+                        font-px: 13;
+                        clicked => { root.stop-host-clicked(); }
+                    }
                 }
+            }
 
-                Text {
-                    text: root.error-message != "" ? root.error-message : root.status-label;
-                    color: root.status-code == "error" ? #FCA5A5 : Theme.text-primary;
-                    font-size: 13px;
-                    vertical-alignment: center;
+            // Right column: Service elevation, File Transfer, Trusted Clients
+            Rectangle {
+                width: 330px;
+                background: Theme.surface;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 14px;
+
+                    // Windows Service block
+                    VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "QUYỀN ADMIN / UAC SERVICE";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            ActionBtn {
+                                label: "Kiểm tra";
+                                btn-height: 26px;
+                                font-px: 11;
+                                clicked => { root.refresh-service-clicked(); }
+                            }
+                        }
+                        Rectangle {
+                            background: root.service-running ? #0E241C : Theme.bg;
+                            border-color: root.service-running ? Theme.status-connected : Theme.border;
+                            border-width: 1px;
+                            border-radius: 6px;
+                            HorizontalLayout {
+                                padding: 10px;
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    y: (parent.height - self.height) / 2;
+                                    background: root.service-running ? Theme.status-connected : Theme.status-connecting;
+                                }
+                                Text {
+                                    text: root.service-status-text;
+                                    color: root.service-running ? #6EE7B7 : Theme.text-secondary;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+
+                    // File transfer folder & send
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "TRUYỀN TỆP TIN (TỐI ĐA 512 MIB)";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            font-weight: 700;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.receive-dir;
+                                placeholder-text: "Downloads\\FastDesk";
+                            }
+                            ActionBtn {
+                                label: "Mở";
+                                btn-height: 30px;
+                                clicked => { root.open-receive-dir-clicked(); }
+                            }
+                            ActionBtn {
+                                label: "Gửi tệp";
+                                btn-height: 30px;
+                                enabled: root.host-running && root.status-code == "connected";
+                                clicked => { root.send-file-clicked(); }
+                            }
+                        }
+                        if root.file-transfer-status != "": Text {
+                            text: root.file-transfer-status;
+                            color: Theme.status-connected;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        if root.file-offer-visible: Rectangle {
+                            background: Theme.accent-soft;
+                            border-color: Theme.accent;
+                            border-width: 1px;
+                            border-radius: 6px;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+                                Text {
+                                    text: root.file-offer-text;
+                                    color: Theme.text-primary;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    ActionBtn {
+                                        label: "Chấp nhận";
+                                        primary: true;
+                                        horizontal-stretch: 1;
+                                        btn-height: 28px;
+                                        clicked => { root.respond-file-offer-clicked(true); }
+                                    }
+                                    ActionBtn {
+                                        label: "Từ chối";
+                                        btn-height: 28px;
+                                        clicked => { root.respond-file-offer-clicked(false); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border; }
+
+                    // Trusted Clients list
+                    VerticalLayout {
+                        vertical-stretch: 1;
+                        spacing: 8px;
+                        Text {
+                            text: "THIẾT BỊ ĐƯỢC PHÉP VÀO 1 CHẠM (" + root.trusted-clients.length + ")";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            font-weight: 700;
+                        }
+
+                        if root.trusted-clients.length == 0: Rectangle {
+                            vertical-stretch: 1;
+                            background: Theme.bg;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 14px;
+                                alignment: center;
+                                Text {
+                                    text: "Chưa cấp quyền 1 chạm cho thiết bị nào.";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.trusted-clients.length > 0: ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                for dev in root.trusted-clients: Rectangle {
+                                    background: Theme.elevated;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 8px;
+                                        alignment: space-between;
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            Text {
+                                                text: dev.name;
+                                                color: Theme.text-primary;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                            }
+                                            Text {
+                                                text: dev.fingerprint;
+                                                font-family: Theme.font-mono;
+                                                color: Theme.text-muted;
+                                                font-size: 10px;
+                                            }
+                                        }
+                                        ActionBtn {
+                                            label: "Thu hồi";
+                                            danger: true;
+                                            btn-height: 26px;
+                                            font-px: 11;
+                                            clicked => { root.revoke-client-clicked(dev.device-id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

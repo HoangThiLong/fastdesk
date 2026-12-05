@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 use std::net::SocketAddr;
 
 use anyhow::Result;
@@ -24,6 +26,7 @@ fn run_host_gui(interfaces: Vec<fastdesk_network::NetworkInterfaceInfo>) -> Resu
     window.set_status_label("Chưa kết nối".into());
 
     let active_host = wire_host_ui(&window, interfaces, None, false, false);
+    let _log_timer = fastdesk_ui::wire_log_drawer(&window);
     window.run()?;
 
     if let Some(running) = active_host.lock().take() {
@@ -120,6 +123,8 @@ fn main() -> Result<()> {
                 receive_dir: None,
                 file_send_rx: None,
                 file_offer_decision_rx: None,
+                initial_video_mode: None,
+                audio_enabled_flag: None,
             })
             .await;
         }

@@ -1,0 +1,142 @@
+import { Theme } from "../themes/dark.slint";
+
+export component ActionBtn inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> active-toggle: false;
+    in property <bool> enabled: true;
+    in property <length> btn-height: 34px;
+    in property <int> font-px: 12;
+
+    callback clicked();
+
+    height: root.btn-height;
+    min-width: txt.preferred-width + 24px;
+    border-radius: 6px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: !root.enabled ? Theme.border
+        : root.danger ? #7F1D1D
+        : root.active-toggle ? Theme.accent
+        : touch.has-hover ? Theme.border-strong : Theme.border;
+
+    background: !root.enabled ? #14171E
+        : root.primary ? (touch.pressed ? Theme.accent-pressed : touch.has-hover ? Theme.accent-hover : Theme.accent)
+        : root.danger ? (touch.pressed ? #451215 : touch.has-hover ? #351317 : #241114)
+        : root.active-toggle ? (touch.pressed ? #361E0D : Theme.accent-soft)
+        : (touch.pressed ? #14171E : touch.has-hover ? Theme.hover-fill : Theme.elevated);
+
+    txt := Text {
+        text: root.label;
+        font-size: root.font-px * 1px;
+        font-weight: root.primary || root.active-toggle ? 700 : 600;
+        color: !root.enabled ? Theme.text-muted
+            : root.primary ? Theme.on-accent
+            : root.danger ? #FCA5A5
+            : root.active-toggle ? Theme.accent-hover
+            : Theme.text-primary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component ModeChip inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 28px;
+    min-width: txt.preferred-width + 18px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent : (touch.has-hover && root.enabled ? Theme.border-strong : Theme.border);
+    background: root.selected ? Theme.accent-soft : (touch.pressed ? Theme.bg : touch.has-hover && root.enabled ? Theme.hover-fill : Theme.elevated);
+
+    txt := Text {
+        text: root.label;
+        font-size: 11px;
+        font-weight: root.selected ? 700 : 500;
+        color: !root.enabled ? Theme.text-muted : root.selected ? Theme.accent-hover : Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component NavRailItem inherits Rectangle {
+    in property <string> title: "";
+    in property <string> badge: "";
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 38px;
+    border-radius: 6px;
+    background: root.selected ? Theme.elevated : (touch.pressed ? Theme.surface : touch.has-hover ? #151922 : transparent);
+
+    // Crisp left indicator bar
+    if root.selected: Rectangle {
+        x: 0px;
+        y: 8px;
+        width: 3px;
+        height: parent.height - 16px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 8px;
+        alignment: space-between;
+
+        Text {
+            text: root.title;
+            font-size: 13px;
+            font-weight: root.selected ? 700 : 500;
+            color: root.selected ? Theme.text-primary : (touch.has-hover ? Theme.text-primary : Theme.text-secondary);
+            vertical-alignment: center;
+        }
+
+        if root.badge != "": Rectangle {
+            height: 18px;
+            min-width: btxt.preferred-width + 10px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: Theme.accent-soft;
+            border-width: 1px;
+            border-color: Theme.accent;
+            btxt := Text {
+                text: root.badge;
+                font-size: 10px;
+                font-weight: 700;
+                font-family: Theme.font-mono;
+                color: Theme.accent-hover;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}

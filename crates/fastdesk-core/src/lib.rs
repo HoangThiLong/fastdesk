@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod auth;
 pub mod config;
 pub mod file_transfer;
@@ -5,16 +6,27 @@ pub mod session;
 pub mod trust_store;
 pub mod wol;
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fmt;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use thiserror::Error;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::{Context, Filter};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
+
+pub use audio::{
+    decode_adpcm_stereo_frame, encode_adpcm_stereo_frame, is_pcm_silent, AudioPlayerHandle,
+    EncodedAudioChunk, WasapiAudioPlayer, WasapiLoopbackCapturer, AUDIO_CHANNELS,
+    AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
+};
 
 pub use auth::{
     build_probe_response_payload, build_trusted_auth_token, current_unix_secs,
@@ -243,12 +255,170 @@ impl<S: Subscriber> Filter<S> for IceNoiseFilter {
     }
 }
 
-/// Initializes structured tracing with `RUST_LOG` fallback to `info`.
+/// Video resolution + framerate presets exposed in Host and Client Gaming controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoModePreset {
+    #[default]
+    Hd720p30,
+    Hd720p60,
+    Fhd1080p30,
+    Fhd1080p60,
+}
+
+impl VideoModePreset {
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            0 => Self::Hd720p30,
+            1 => Self::Hd720p60,
+            2 => Self::Fhd1080p30,
+            3 => Self::Fhd1080p60,
+            _ => Self::Fhd1080p60,
+        }
+    }
+
+    pub fn to_index(self) -> i32 {
+        match self {
+            Self::Hd720p30 => 0,
+            Self::Hd720p60 => 1,
+            Self::Fhd1080p30 => 2,
+            Self::Fhd1080p60 => 3,
+        }
+    }
+
+    pub fn dimensions_fps(self) -> (u32, u32, u32) {
+        match self {
+            Self::Hd720p30 => (1280, 720, 30),
+            Self::Hd720p60 => (1280, 720, 60),
+            Self::Fhd1080p30 => (1920, 1080, 30),
+            Self::Fhd1080p60 => (1920, 1080, 60),
+        }
+    }
+
+    pub fn recommended_bitrate_kbps(self) -> u32 {
+        match self {
+            Self::Hd720p30 => 3000,
+            Self::Hd720p60 => 5000,
+            Self::Fhd1080p30 => 8000,
+            Self::Fhd1080p60 => 12000,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hd720p30 => "720p · 30 FPS",
+            Self::Hd720p60 => "720p · 60 FPS",
+            Self::Fhd1080p30 => "1080p · 30 FPS",
+            Self::Fhd1080p60 => "1080p · 60 FPS (Game)",
+        }
+    }
+}
+
+/// Attaches stdout/stderr to the parent terminal when launched from CLI, while keeping
+/// double-clicked GUI launches completely free of any PowerShell/console window.
+pub fn attach_parent_console_if_present() {
+    #[cfg(windows)]
+    unsafe {
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        let _ = windows::Win32::System::Console::AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+const MAX_UI_LOG_LINES: usize = 300;
+static UI_LOG_REVISION: AtomicU64 = AtomicU64::new(0);
+static UI_LOG_LINES: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+
+fn ui_log_ring() -> &'static Mutex<VecDeque<String>> {
+    UI_LOG_LINES.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_UI_LOG_LINES)))
+}
+
+/// Monotonic revision bumped whenever a new log line is recorded for the in-app log panel.
+pub fn log_revision() -> u64 {
+    UI_LOG_REVISION.load(Ordering::Relaxed)
+}
+
+/// Snapshot of recent in-app log lines joined by `\n`.
+pub fn recent_logs_text() -> String {
+    let guard = ui_log_ring().lock();
+    let mut out = String::with_capacity(guard.len() * 80);
+    for (i, line) in guard.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Clears the in-app log ring buffer.
+pub fn clear_recent_logs() {
+    ui_log_ring().lock().clear();
+    UI_LOG_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy)]
+struct TeeUiLogMakeWriter;
+
+struct TeeUiLogWriter {
+    buf: Vec<u8>,
+}
+
+impl<'a> MakeWriter<'a> for TeeUiLogMakeWriter {
+    type Writer = TeeUiLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TeeUiLogWriter {
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
+impl Write for TeeUiLogWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(data);
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        Ok(())
+    }
+}
+
+impl Drop for TeeUiLogWriter {
+    fn drop(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&self.buf);
+        let mut guard = ui_log_ring().lock();
+        let mut pushed = false;
+        for raw in text.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if guard.len() >= MAX_UI_LOG_LINES {
+                guard.pop_front();
+            }
+            guard.push_back(trimmed.to_string());
+            pushed = true;
+        }
+        if pushed {
+            UI_LOG_REVISION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Initializes structured tracing with `RUST_LOG` fallback to `info` and feeds the in-app log viewer.
 pub fn init_tracing(component: &str) {
+    attach_parent_console_if_present();
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn"));
     let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_target(true)
+        .with_ansi(false)
+        .with_target(false)
+        .with_writer(TeeUiLogMakeWriter)
         .with_filter(IceNoiseFilter { env_filter });
     let _ = tracing_subscriber::registry().with(fmt_layer).try_init();
 

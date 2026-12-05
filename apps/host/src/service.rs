@@ -974,8 +974,10 @@ pub fn run_windows_service() -> Result<()> {
 /// Runs `sc.exe start FastDeskService` cleanly when user clicks Start Service in elevated mode
 /// (or reports clear guidance when User isn't Administrator).
 pub fn try_start_windows_service_via_sc() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
     let out = Command::new("sc.exe")
         .args(["start", SERVICE_NAME])
+        .creation_flags(CREATE_NO_WINDOW.0)
         .output()
         .map_err(|e| format!("Không chạy được sc.exe: {e}"))?;
     if out.status.success() {

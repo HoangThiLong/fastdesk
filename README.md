@@ -2,27 +2,26 @@
 
 [Tiếng Việt](#tiếng-việt) | [English](#english)
 
-> **Phiên bản hiện tại / Current version:** `v0.1.0-alpha.2` (bản Alpha thử nghiệm sau Task 12 & 13)
+> **Phiên bản hiện tại / Current version:** `v0.1.0`
 
 ---
 
 ## Tiếng Việt
 
-Ứng dụng điều khiển máy tính từ xa cho Windows (nhẹ, độ trễ thấp, viết bằng Rust + Slint).
+Ứng dụng điều khiển máy tính & chơi game từ xa cho Windows (nhẹ, độ trễ thấp, viết bằng Rust + Slint).
 
 ### Tính năng chính
 
-- **Xem & điều khiển từ xa (WebRTC / LAN):** Kết nối qua Internet (`Room ID` + mã 6 số, hỗ trợ Direct P2P / Relay) hoặc mạng LAN (`IP:Port`).
-- **Kết nối 1 chạm:** Lưu thiết bị đã tin cậy (tự động lưu trong file mã hóa AES-256-GCM kèm khóa chính trong Windows Credential Manager) để lần sau bấm kết nối ngay không cần nhập lại mã.
-- **Chuột, bàn phím & Gamepad:** Tối ưu kéo thả mượt, hỗ trợ phím chức năng/hệ thống (`Win`, `CapsLock`, `NumLock`, `PrintScreen`, Numpad, `Ctrl+phím`), tự nhả phím/nút khi mất focus, và truyền tay cầm Xbox/PlayStation *(máy Host cần cài thêm driver ViGEmBus)*.
-- **Gửi/nhận file hai chiều:** Truyền file qua WebRTC hoặc LAN UDP với thanh tiến độ, kiểm tra SHA-256, hỏi xác nhận `[Chấp nhận]` / `[Từ chối]` trước khi nhận, giới hạn **512 MiB/file**.
-- **Wake-on-LAN:** Đánh thức máy Host đang Sleep cùng mạng LAN bằng nút **Đánh thức** (nhận diện NIC/MAC qua Win32 API đa ngôn ngữ).
-- **Ẩn màn hình (Privacy Mode):** Làm tối đen màn hình vật lý máy Host khi đang kết nối *(bấm `Ctrl + Alt + P` để khôi phục nhanh)*.
-- **Cửa sổ Admin & UAC:** Hỗ trợ điều khiển Task Manager, Terminal Admin khi cài thêm Windows Service (`FastDeskService`) và hiện banner cảnh báo khi máy Host xuất hiện UAC prompt.
+- **1080p / 60 FPS Gaming & Đổi chế độ trực tiếp:** Tuỳ chọn nhanh `720p·30`, `720p·60`, `1080p·30`, `1080p·60 Game` cùng bitrate tới **20 Mbps** ngay trên thanh HUD nổi thu gọn khi đang stream.
+- **Âm thanh hệ thống WASAPI thời gian thực:** Truyền âm thanh game/máy tính Stereo `48 kHz` độ trễ thấp, có nút bật/tắt trực tiếp trên cả Host và Client.
+- **Giao diện tối giản kiểu StarDesk & Nhật ký tích hợp:** Thanh điều hướng dọc vào thẳng danh sách máy tin cậy, **không bung cửa sổ PowerShell/Console** khi mở app, tích hợp sẵn nút mở **Nhật ký ứng dụng** ngay trong giao diện.
+- **Xem & điều khiển từ xa (WebRTC / LAN):** Kết nối qua Internet (`Room ID` + mã 6 số, Direct P2P / Relay) hoặc mạng LAN (`IP:Port`), lưu thiết bị tin cậy **kết nối 1 chạm** (mã hóa AES-256-GCM).
+- **Chuột 125 Hz, bàn phím & Gamepad:** Chu kỳ gộp chuột `8 ms` mượt cho game, hỗ trợ phím hệ thống (`Win`, `CapsLock`, `NumLock`, `PrintScreen`, Numpad, `Ctrl+phím`) và tay cầm Xbox/PlayStation *(Host cần driver ViGEmBus)*.
+- **Tiện ích đầy đủ:** Chuyển file hai chiều (tới **512 MiB**, kiểm tra SHA-256), **Wake-on-LAN**, **Privacy Mode** làm tối màn hình Host (`Ctrl + Alt + P`), và hỗ trợ cửa sổ Admin/UAC qua `FastDeskService`.
 
 ### Cài đặt nhanh
 
-1. Tải **`fastdesk-alpha-pack.zip`** tại mục **[Releases](https://github.com/HoangThiLong/fastdesk/releases/tag/v0.1.0-alpha.2)** và giải nén toàn bộ vào cùng một thư mục.
+1. Tải **`fastdesk-v0.1.0-windows-x64.zip`** tại mục **[Releases](https://github.com/HoangThiLong/fastdesk/releases/tag/v0.1.0)** và giải nén toàn bộ vào cùng một thư mục.
 2. Nếu máy Windows mới cài chưa chạy được, cài thêm **Microsoft Visual C++ Redistributable (x64)**.
 3. *(Tùy chọn)* Trên máy **Host**:
    - Muốn dùng **Gamepad**: cài driver **ViGEmBus**.
@@ -34,17 +33,15 @@
 
 ### Cách sử dụng
 
-1. **Máy chia sẻ (Host):** Mở `fastdesk-host.exe` (hoặc `fastdesk-client.exe` → **Làm Host**) → bật **Cho phép điều khiển** nếu muốn người kia thao tác → bấm **Bắt đầu chờ kết nối** → gửi **Room ID** và **Mã 6 số** cho bạn.
-2. **Máy điều khiển (Client):** Mở `fastdesk-client.exe` → **Kết nối tới Host** → nhập **Room ID** và **Mã 6 số** (hoặc `IP:Port` nếu cùng LAN) → bấm **Kết nối**.
-3. Sau khi kết nối lần đầu, Host bấm **Tin cậy** để từ lần sau Client kết nối **1 chạm** (hoặc gửi **Đánh thức** WoL).
+1. **Máy chia sẻ (Host):** Mở `fastdesk-host.exe` (hoặc mở `fastdesk-client.exe` → tab **Chia sẻ máy này**) → bật **Cho phép điều khiển** → bấm **Bắt đầu chia sẻ** → gửi **Room ID** và **Mã 6 số**.
+2. **Máy điều khiển (Client):** Mở `fastdesk-client.exe` → nhập **Room ID** và **Mã 6 số** (hoặc `IP:Port` nếu cùng LAN) → bấm **Kết nối**.
+3. Sau khi kết nối lần đầu, Host bấm **Tin cậy** để từ lần sau Client kết nối **1 chạm** hoặc bấm **Đánh thức (WoL)**.
 
-### Hạn chế đã biết (Bản Alpha)
+### Lưu ý
 
-- Chưa test rộng trên nhiều cấu hình mạng/phần cứng; một số tình huống chuột (đa màn hình, DPI scaling cao) chưa kiểm thử kỹ.
-- **Wake-on-LAN** chỉ hoạt động khi 2 máy cùng mạng LAN và Host đã bật WoL trong BIOS/UEFI + Device Manager NIC.
-- **UAC / Windows Service** cần kiểm thử thực tế thêm trên nhiều phiên bản Windows 10/11.
-- **Chuyển file** giới hạn tối đa **512 MiB** mỗi file để bảo đảm ổn định phiên.
-- **Keyring / Trust Store mới** (file mã hóa AES-256-GCM + khóa chính trong Windows Credential Manager) cần test quá trình tự động migrate từ danh sách tin cậy của bản `v0.1.0-alpha` cũ.
+- **Wake-on-LAN** cần 2 máy cùng mạng LAN và Host đã bật WoL trong BIOS/UEFI + Device Manager NIC.
+- **Chuyển file** giới hạn tối đa **512 MiB** mỗi file.
+- OpenH264 hiện mã hóa bằng CPU; nếu mạng yếu hoặc CPU tải cao có thể hạ nhanh về `720p · 60 FPS` ngay trên thanh HUD.
 
 ### Gửi báo lỗi & Build từ nguồn
 
@@ -59,17 +56,16 @@ Lightweight, low-latency remote desktop application for Windows built with Rust 
 
 ### Key Features
 
-- **Remote View & Control (WebRTC / LAN):** Connect over the Internet (`Room ID` + 6-digit code, Direct P2P / Relay) or LAN (`IP:Port`).
-- **1-Tap Connect:** Store trusted devices (AES-256-GCM encrypted file with master key in Windows Credential Manager) to reconnect without re-entering codes.
-- **Mouse, Keyboard & Gamepad:** Smooth dragging, extended key support (`Win`, `CapsLock`, `NumLock`, `PrintScreen`, Numpad, `Ctrl+key`), auto-release on focus loss, and Xbox/PlayStation controller forwarding *(Host requires ViGEmBus driver)*.
-- **Two-Way File Transfer:** Send files over WebRTC or LAN UDP with progress bar, SHA-256 verification, explicit `[Chấp nhận]` / `[Từ chối]` confirmation prompt, capped at **512 MiB/file**.
-- **Wake-on-LAN:** Wake a sleeping Host on the same LAN via **Đánh thức** (locale-independent Win32 NIC/MAC detection).
-- **Privacy Mode:** Blank the Host's physical display during a session *(press `Ctrl + Alt + P` to restore immediately)*.
-- **Admin Windows & UAC:** Control Task Manager and elevated terminals when `FastDeskService` is installed, with a UAC warning banner for the Client.
+- **1080p / 60 FPS Gaming & Live Quality Switcher:** Switch live between `720p·30`, `720p·60`, `1080p·30`, and `1080p·60 Game` up to **20 Mbps** from the collapsible floating HUD.
+- **Real-Time WASAPI System Audio:** Low-latency `48 kHz` stereo desktop/game audio streaming with instant mute toggles on both Host and Client.
+- **Clean StarDesk-Style UI & Built-in Log Drawer:** Direct device dashboard with a left navigation rail, **zero external PowerShell/console windows**, and an integrated live log viewer.
+- **Remote View & Control (WebRTC / LAN):** Internet (`Room ID` + 6-digit code, Direct P2P / Relay) or LAN (`IP:Port`) with **1-tap reconnect** for trusted devices.
+- **125 Hz Gaming Mouse, Keyboard & Gamepad:** `8 ms` mouse coalescing, system keys, and Xbox/PlayStation controller forwarding *(Host requires ViGEmBus)*.
+- **Full Desktop Toolkit:** Two-way file transfer (**512 MiB** max, SHA-256 verified), **Wake-on-LAN**, **Privacy Mode** (`Ctrl + Alt + P`), and Admin/UAC support via `FastDeskService`.
 
 ### Quick Setup
 
-1. Download **`fastdesk-alpha-pack.zip`** from **[Releases](https://github.com/HoangThiLong/fastdesk/releases/tag/v0.1.0-alpha.2)** and extract all files into the same folder.
+1. Download **`fastdesk-v0.1.0-windows-x64.zip`** from **[Releases](https://github.com/HoangThiLong/fastdesk/releases/tag/v0.1.0)** and extract all files into the same folder.
 2. Install **Microsoft Visual C++ Redistributable (x64)** if running on a clean Windows machine.
 3. *(Optional on Host)*:
    - For **Gamepad**: install the **ViGEmBus** driver.

@@ -198,6 +198,11 @@ impl DxgiCapturer {
         })
     }
 
+    /// Returns a reference to the latest captured BGRA frame without copying.
+    pub fn last_frame(&self) -> &CapturedFrame {
+        &self.frame
+    }
+
     fn create_staging_texture(
         device: &ID3D11Device,
         width: u32,

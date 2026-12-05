@@ -8,6 +8,7 @@ license.workspace = true
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 keyring = { workspace = true }
+parking_lot = { workspace = true }
 rand = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }

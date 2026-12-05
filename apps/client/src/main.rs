@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 mod gamepad;
 
 use std::collections::{HashMap, VecDeque};
@@ -13,9 +15,9 @@ use fastdesk_core::{
     build_trusted_auth_token, current_unix_secs, default_receive_dir, init_tracing,
     load_or_create_persistent_identity, local_device_name, parse_mac_address, pick_file_dialog,
     pubkey_fingerprint, send_wol_magic_packet, verify_device_id_matches_pubkey,
-    verify_probe_response_payload, ClientTrustStore, DeviceIdentity, HeartbeatTracker,
-    KeyringTrustStore, LatestQueue, LocalRuntimeConfig, MetricsAggregator, SessionState,
-    TrustedHost,
+    verify_probe_response_payload, AudioPlayerHandle, ClientTrustStore, DeviceIdentity,
+    EncodedAudioChunk, HeartbeatTracker, KeyringTrustStore, LatestQueue, LocalRuntimeConfig,
+    MetricsAggregator, SessionState, TrustedHost, VideoModePreset, WasapiAudioPlayer,
 };
 use fastdesk_host::ui_glue::wire_host_ui;
 use fastdesk_input::{slint_key_to_vk_with_modifiers, vk_to_scancode};
@@ -31,8 +33,9 @@ use fastdesk_protocol::{
     WireMessage,
 };
 use fastdesk_ui::{
-    apply_connected_route, apply_session_metrics, apply_session_state, set_trusted_hosts_model,
-    MainWindow, TrustedDeviceRow, VideoSurface,
+    apply_connected_route, apply_session_metrics, apply_session_state, bitrate_kbps_from_index,
+    index_from_bitrate_kbps, set_trusted_hosts_model, wire_log_drawer, MainWindow,
+    TrustedDeviceRow, VideoSurface,
 };
 use parking_lot::Mutex;
 use slint::{ComponentHandle, Weak};
@@ -334,10 +337,44 @@ impl InputSender {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VideoRequestSpec {
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+}
+
+impl VideoRequestSpec {
+    fn from_ui(win: &MainWindow, cli_bitrate_kbps: Option<u32>) -> Self {
+        let preset = VideoModePreset::from_index(win.get_client_video_mode_index());
+        let (width, height, fps) = preset.dimensions_fps();
+        let bitrate_kbps = cli_bitrate_kbps
+            .unwrap_or_else(|| bitrate_kbps_from_index(win.get_client_bitrate_index()));
+        Self {
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+        }
+    }
+
+    fn into_wire(self) -> WireMessage {
+        WireMessage::SetVideoMode {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            bitrate_kbps: self.bitrate_kbps,
+        }
+    }
+}
+
 enum ClientFileCmd {
     SendFile(PathBuf),
     RespondOffer(bool),
     Cancel,
+    SetVideoMode(VideoRequestSpec),
+    SetAudioEnabled(bool),
 }
 
 fn apply_file_transfer_ui(weak_window: &Weak<MainWindow>, ui: FileTransferUiUpdate) {
@@ -357,6 +394,7 @@ struct ClientSessionHandle {
     stop: Arc<AtomicBool>,
     input_sender: InputSender,
     file_tx: tokio::sync::mpsc::UnboundedSender<ClientFileCmd>,
+    audio_player: Option<WasapiAudioPlayer>,
     runtime_thread: Option<std::thread::JoinHandle<()>>,
     decode_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -376,13 +414,17 @@ impl ClientSessionHandle {
         if let Some(h) = self.decode_thread.take() {
             let _ = h.join();
         }
+        if let Some(aud) = self.audio_player.take() {
+            aud.join();
+        }
     }
 
     fn shutdown_async(mut self) {
         self.signal_stop();
         let rt = self.runtime_thread.take();
         let dec = self.decode_thread.take();
-        if rt.is_some() || dec.is_some() {
+        let aud = self.audio_player.take();
+        if rt.is_some() || dec.is_some() || aud.is_some() {
             let _ = std::thread::Builder::new()
                 .name("fastdesk-client-shutdown".into())
                 .spawn(move || {
@@ -391,6 +433,9 @@ impl ClientSessionHandle {
                     }
                     if let Some(h) = dec {
                         let _ = h.join();
+                    }
+                    if let Some(a) = aud {
+                        a.join();
                     }
                 });
         }
@@ -561,11 +606,15 @@ fn spawn_probe_trusted_hosts(
 
 fn start_client_session(
     target: ClientTarget,
+    initial_video: VideoRequestSpec,
+    audio_muted: Arc<AtomicBool>,
     weak_window: Weak<MainWindow>,
     surface: Arc<Mutex<VideoSurface>>,
     online_cache: Arc<Mutex<HashMap<String, bool>>>,
 ) -> ClientSessionHandle {
     let stop = Arc::new(AtomicBool::new(false));
+    let audio_player = WasapiAudioPlayer::spawn(Arc::clone(&stop), Arc::clone(&audio_muted));
+    let audio_handle = audio_player.handle();
     let encoded_queue = LatestQueue::<EncodedPacket>::new(2);
     let (tx_wake_dec, rx_wake_dec) = crossbeam_channel::bounded::<()>(1);
     let (tx_to_ui, rx_from_dec) = crossbeam_channel::bounded::<DecodedFrame>(2);
@@ -575,10 +624,10 @@ fn start_client_session(
 
     for _ in 0..2 {
         let _ = tx_recycle.try_send(DecodedFrame {
-            width: 1280,
-            height: 720,
+            width: 1920,
+            height: 1080,
             timestamp_us: 0,
-            rgba: vec![0u8; 1280 * 720 * 4],
+            rgba: vec![0u8; 1920 * 1080 * 4],
         });
     }
 
@@ -654,6 +703,8 @@ fn start_client_session(
                                                 frame.height,
                                                 &frame.rgba,
                                             ) {
+                                                win.set_stream_video_width(frame.width as i32);
+                                                win.set_stream_video_height(frame.height as i32);
                                                 win.set_video_frame(img);
                                                 win.set_has_frame(true);
                                             }
@@ -711,6 +762,9 @@ fn start_client_session(
                 ClientTarget::LanUdp(target_addr) => {
                     run_lan_udp_client_loop(
                         target_addr,
+                        initial_video,
+                        audio_muted,
+                        audio_handle,
                         weak_window,
                         stop_net,
                         inp_net,
@@ -731,12 +785,18 @@ fn start_client_session(
                     force_relay,
                     stun_only,
                 } => {
+                    let mut init_spec = initial_video;
+                    if let Some(kbps) = requested_bitrate_kbps {
+                        init_spec.bitrate_kbps = kbps;
+                    }
                     run_webrtc_client_loop(
                         signaling_url_override,
                         room,
                         pairing_code,
                         trusted_host,
-                        requested_bitrate_kbps,
+                        init_spec,
+                        audio_muted,
+                        audio_handle,
                         force_relay,
                         stun_only,
                         weak_window,
@@ -759,6 +819,7 @@ fn start_client_session(
         stop,
         input_sender,
         file_tx,
+        audio_player: Some(audio_player),
         runtime_thread: Some(runtime_thread),
         decode_thread: Some(decode_thread),
     }
@@ -767,6 +828,9 @@ fn start_client_session(
 #[allow(clippy::too_many_arguments)]
 async fn run_lan_udp_client_loop(
     target_addr: SocketAddr,
+    initial_video: VideoRequestSpec,
+    audio_muted: Arc<AtomicBool>,
+    audio_handle: AudioPlayerHandle,
     weak_window: Weak<MainWindow>,
     stop_net: Arc<AtomicBool>,
     inp_net: InputSender,
@@ -794,9 +858,9 @@ async fn run_lan_udp_client_loop(
     let mut session_id = None;
     let hello = WireMessage::Hello {
         protocol_version: 1,
-        width: 1280,
-        height: 720,
-        fps: 30,
+        width: initial_video.width,
+        height: initial_video.height,
+        fps: initial_video.fps,
     };
 
     for attempt in 0..4 {
@@ -859,6 +923,12 @@ async fn run_lan_udp_client_loop(
     let file_peer = AsyncFileTransferPeer::new_lan(default_receive_dir());
     let (file_out_tx, mut file_out_rx) =
         tokio::sync::mpsc::unbounded_channel::<(Vec<WireMessage>, Option<FileTransferUiUpdate>)>();
+    let _ = transport.send_control(&initial_video.into_wire()).await;
+    let _ = transport
+        .send_control(&WireMessage::SetAudioEnabled {
+            enabled: !audio_muted.load(Ordering::Relaxed),
+        })
+        .await;
 
     while !stop_net.load(Ordering::Relaxed) {
         tokio::select! {
@@ -910,6 +980,14 @@ async fn run_lan_udp_client_loop(
                                 let (msgs, ui) = peer_clone.cancel_active().await;
                                 let _ = tx_out.send((msgs, Some(ui)));
                             });
+                        }
+                        ClientFileCmd::SetVideoMode(spec) => {
+                            let _ = transport.send_control(&spec.into_wire()).await;
+                        }
+                        ClientFileCmd::SetAudioEnabled(enabled) => {
+                            let _ = transport
+                                .send_control(&WireMessage::SetAudioEnabled { enabled })
+                                .await;
                         }
                     }
                 }
@@ -1082,6 +1160,27 @@ async fn run_lan_udp_client_loop(
                             }
                         });
                     }
+                    IncomingPacket::Control(WireMessage::AudioFrame {
+                        seq,
+                        sample_rate,
+                        channels,
+                        pred_l,
+                        idx_l,
+                        pred_r,
+                        idx_r,
+                        data,
+                    }) => {
+                        audio_handle.push(EncodedAudioChunk {
+                            seq,
+                            sample_rate,
+                            channels,
+                            pred_l,
+                            idx_l,
+                            pred_r,
+                            idx_r,
+                            data,
+                        });
+                    }
                     IncomingPacket::Control(WireMessage::Disconnect) => {
                         let weak_disc = weak_window.clone();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -1115,7 +1214,9 @@ async fn run_webrtc_client_loop(
     room: String,
     pairing_code: String,
     trusted_host: Option<TrustedHost>,
-    requested_bitrate_kbps: Option<u32>,
+    initial_video: VideoRequestSpec,
+    audio_muted: Arc<AtomicBool>,
+    audio_handle: AudioPlayerHandle,
     force_relay: bool,
     stun_only: bool,
     weak_window: Weak<MainWindow>,
@@ -1386,18 +1487,25 @@ async fn run_webrtc_client_loop(
     let mut heartbeat = HeartbeatTracker::new(Duration::from_secs(6));
     let mut metrics = MetricsAggregator::new();
     let mut prev_transport_drops = 0u64;
-    let mut pending_bitrate_kbps = requested_bitrate_kbps;
+    let mut pending_video_mode = Some(initial_video);
+    let mut pending_audio_enabled = Some(!audio_muted.load(Ordering::Relaxed));
     let file_peer = AsyncFileTransferPeer::new(default_receive_dir());
     let (file_out_tx, mut file_out_rx) =
         tokio::sync::mpsc::unbounded_channel::<(Vec<WireMessage>, Option<FileTransferUiUpdate>)>();
-    if let Some(kbps) = pending_bitrate_kbps {
-        if transport.input_channels_ready()
-            && transport
-                .send_control(&WireMessage::SetBitrate { bitrate_kbps: kbps })
+    if transport.input_channels_ready() {
+        if let Some(spec) = pending_video_mode {
+            if transport.send_control(&spec.into_wire()).await.is_ok() {
+                pending_video_mode = None;
+            }
+        }
+        if let Some(en) = pending_audio_enabled {
+            if transport
+                .send_control(&WireMessage::SetAudioEnabled { enabled: en })
                 .await
                 .is_ok()
-        {
-            pending_bitrate_kbps = None;
+            {
+                pending_audio_enabled = None;
+            }
         }
     }
 
@@ -1464,6 +1572,23 @@ async fn run_webrtc_client_loop(
                                 let (msgs, ui) = peer_clone.cancel_active().await;
                                 let _ = tx_out.send((msgs, Some(ui)));
                             });
+                        }
+                        ClientFileCmd::SetVideoMode(spec) => {
+                            if !transport.input_channels_ready()
+                                || transport.send_control(&spec.into_wire()).await.is_err()
+                            {
+                                pending_video_mode = Some(spec);
+                            }
+                        }
+                        ClientFileCmd::SetAudioEnabled(enabled) => {
+                            if !transport.input_channels_ready()
+                                || transport
+                                    .send_control(&WireMessage::SetAudioEnabled { enabled })
+                                    .await
+                                    .is_err()
+                            {
+                                pending_audio_enabled = Some(enabled);
+                            }
                         }
                     }
                 }
@@ -1546,14 +1671,20 @@ async fn run_webrtc_client_loop(
                 }
             }
             _ = retry_interval.tick() => {
-                if let Some(kbps) = pending_bitrate_kbps {
-                    if transport.input_channels_ready()
-                        && transport
-                            .send_control(&WireMessage::SetBitrate { bitrate_kbps: kbps })
+                if transport.input_channels_ready() {
+                    if let Some(spec) = pending_video_mode {
+                        if transport.send_control(&spec.into_wire()).await.is_ok() {
+                            pending_video_mode = None;
+                        }
+                    }
+                    if let Some(en) = pending_audio_enabled {
+                        if transport
+                            .send_control(&WireMessage::SetAudioEnabled { enabled: en })
                             .await
                             .is_ok()
-                    {
-                        pending_bitrate_kbps = None;
+                        {
+                            pending_audio_enabled = None;
+                        }
                     }
                 }
             }
@@ -1671,6 +1802,27 @@ async fn run_webrtc_client_loop(
                             if let Some(win) = weak_uac.upgrade() {
                                 win.set_uac_prompt_active(uac_active);
                             }
+                        });
+                    }
+                    WireMessage::AudioFrame {
+                        seq,
+                        sample_rate,
+                        channels,
+                        pred_l,
+                        idx_l,
+                        pred_r,
+                        idx_r,
+                        data,
+                    } => {
+                        audio_handle.push(EncodedAudioChunk {
+                            seq,
+                            sample_rate,
+                            channels,
+                            pred_l,
+                            idx_l,
+                            pred_r,
+                            idx_r,
+                            data,
                         });
                     }
                     WireMessage::Disconnect => {
@@ -1804,10 +1956,19 @@ fn main() -> Result<()> {
     }
 
     let window = MainWindow::new()?;
-    window.set_active_page("home".into());
+    let _log_timer = wire_log_drawer(&window);
+    window.set_active_page("client".into());
     window.set_can_go_home(true);
+    window.set_client_video_mode_index(VideoModePreset::Fhd1080p60.to_index());
+    window.set_client_bitrate_index(
+        cli_bitrate_kbps
+            .map(index_from_bitrate_kbps)
+            .unwrap_or_else(|| index_from_bitrate_kbps(12000)),
+    );
+    window.set_audio_enabled(true);
     window.set_remote_control_enabled(cli_enable_input);
     let remote_control_shared = Arc::new(AtomicBool::new(cli_enable_input));
+    let audio_muted = Arc::new(AtomicBool::new(false));
     apply_session_state(&window, &SessionState::Disconnected);
 
     let active_host = wire_host_ui(
@@ -1818,16 +1979,25 @@ fn main() -> Result<()> {
         cli_stun_only,
     );
 
-    let surface = Arc::new(Mutex::new(VideoSurface::new(1280, 720)));
+    let surface = Arc::new(Mutex::new(VideoSurface::new(1920, 1080)));
     let active_session = Arc::new(Mutex::new(Option::<ClientSessionHandle>::None));
     let online_cache = Arc::new(Mutex::new(HashMap::<String, bool>::new()));
     let probing_flag = Arc::new(AtomicBool::new(false));
     set_trusted_hosts_model(&window, load_trusted_host_rows(&online_cache.lock(), false));
+    if !cli_webrtc {
+        spawn_probe_trusted_hosts(
+            window.as_weak(),
+            Arc::clone(&online_cache),
+            Arc::clone(&probing_flag),
+            Arc::clone(&active_session),
+            cli_signaling_url.clone(),
+        );
+    }
 
     let weak_nav_home = window.as_weak();
     window.on_navigate_home(move || {
         if let Some(win) = weak_nav_home.upgrade() {
-            win.set_active_page("home".into());
+            win.set_active_page("client".into());
             win.set_error_message("".into());
             if !win.get_is_connecting() && !win.get_host_running() {
                 win.set_status_code("idle".into());
@@ -1938,6 +2108,7 @@ fn main() -> Result<()> {
     let sess_lan = Arc::clone(&active_session);
     let surf_lan = Arc::clone(&surface);
     let cache_lan = Arc::clone(&online_cache);
+    let aud_lan = Arc::clone(&audio_muted);
     let sig_override_lan = cli_signaling_url.clone();
     window.on_connect_lan_requested(move |addr_text| {
         let Some(win) = weak_lan.upgrade() else {
@@ -1964,9 +2135,12 @@ fn main() -> Result<()> {
                 if let Some(old) = sess_lan.lock().take() {
                     old.shutdown_async();
                 }
+                let video_spec = VideoRequestSpec::from_ui(&win, cli_bitrate_kbps);
                 apply_session_state(&win, &SessionState::Connecting);
                 let handle = start_client_session(
                     target,
+                    video_spec,
+                    Arc::clone(&aud_lan),
                     weak_lan.clone(),
                     Arc::clone(&surf_lan),
                     Arc::clone(&cache_lan),
@@ -1983,6 +2157,7 @@ fn main() -> Result<()> {
     let sess_trusted = Arc::clone(&active_session);
     let surf_trusted = Arc::clone(&surface);
     let cache_trusted = Arc::clone(&online_cache);
+    let aud_trusted = Arc::clone(&audio_muted);
     let sig_trusted = cli_signaling_url.clone();
     window.on_connect_trusted_requested(move |device_id| {
         let Some(win) = weak_trusted_conn.upgrade() else {
@@ -2002,6 +2177,7 @@ fn main() -> Result<()> {
         }
         win.set_room_id(th.room_id.clone().into());
         win.set_pairing_code("".into());
+        let video_spec = VideoRequestSpec::from_ui(&win, cli_bitrate_kbps);
         apply_session_state(&win, &SessionState::Connecting);
         let room = th.room_id.clone();
         let handle = start_client_session(
@@ -2014,6 +2190,8 @@ fn main() -> Result<()> {
                 force_relay: cli_force_relay,
                 stun_only: cli_stun_only,
             },
+            video_spec,
+            Arc::clone(&aud_trusted),
             weak_trusted_conn.clone(),
             Arc::clone(&surf_trusted),
             Arc::clone(&cache_trusted),
@@ -2025,6 +2203,7 @@ fn main() -> Result<()> {
     let sess_webrtc = Arc::clone(&active_session);
     let surf_webrtc = Arc::clone(&surface);
     let cache_webrtc = Arc::clone(&online_cache);
+    let aud_webrtc = Arc::clone(&audio_muted);
     let sig_override_webrtc = cli_signaling_url.clone();
     window.on_connect_webrtc_requested(move |room_text, code_text| {
         let Some(win) = weak_webrtc.upgrade() else {
@@ -2049,6 +2228,7 @@ fn main() -> Result<()> {
         if let Some(old) = sess_webrtc.lock().take() {
             old.shutdown_async();
         }
+        let video_spec = VideoRequestSpec::from_ui(&win, cli_bitrate_kbps);
         apply_session_state(&win, &SessionState::Connecting);
         let handle = start_client_session(
             ClientTarget::WebRtc {
@@ -2060,11 +2240,44 @@ fn main() -> Result<()> {
                 force_relay: cli_force_relay,
                 stun_only: cli_stun_only,
             },
+            video_spec,
+            Arc::clone(&aud_webrtc),
             weak_webrtc.clone(),
             Arc::clone(&surf_webrtc),
             Arc::clone(&cache_webrtc),
         );
         *sess_webrtc.lock() = Some(handle);
+    });
+
+    let sess_vmode = Arc::clone(&active_session);
+    window.on_video_mode_selected(move |mode_idx, br_idx| {
+        let preset = VideoModePreset::from_index(mode_idx);
+        let (width, height, fps) = preset.dimensions_fps();
+        let bitrate_kbps = bitrate_kbps_from_index(br_idx);
+        if let Some(sess) = sess_vmode.lock().as_ref() {
+            let _ = sess
+                .file_tx
+                .send(ClientFileCmd::SetVideoMode(VideoRequestSpec {
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                }));
+        }
+    });
+
+    let weak_toggle_aud = window.as_weak();
+    let sess_toggle_aud = Arc::clone(&active_session);
+    let aud_muted_toggle = Arc::clone(&audio_muted);
+    window.on_toggle_audio_requested(move || {
+        if let Some(win) = weak_toggle_aud.upgrade() {
+            let next = !win.get_audio_enabled();
+            win.set_audio_enabled(next);
+            aud_muted_toggle.store(!next, Ordering::Relaxed);
+            if let Some(sess) = sess_toggle_aud.lock().as_ref() {
+                let _ = sess.file_tx.send(ClientFileCmd::SetAudioEnabled(next));
+            }
+        }
     });
 
     let weak_toggle_ctl = window.as_weak();
@@ -2125,6 +2338,7 @@ fn main() -> Result<()> {
         window.set_active_page("client".into());
         window.set_room_id(room.clone().into());
         window.set_pairing_code(pairing_code.clone().into());
+        let video_spec = VideoRequestSpec::from_ui(&window, cli_bitrate_kbps);
         apply_session_state(&window, &SessionState::Connecting);
         let handle = start_client_session(
             ClientTarget::WebRtc {
@@ -2136,6 +2350,8 @@ fn main() -> Result<()> {
                 force_relay: cli_force_relay,
                 stun_only: cli_stun_only,
             },
+            video_spec,
+            Arc::clone(&audio_muted),
             window.as_weak(),
             Arc::clone(&surface),
             Arc::clone(&online_cache),

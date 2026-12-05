@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "fastdesk-capture"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "fastdesk-client"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1482,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "fastdesk-codec"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "openh264",
  "thiserror 2.0.21",
@@ -1491,11 +1491,12 @@ dependencies = [
 
 [[package]]
 name = "fastdesk-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
  "keyring",
+ "parking_lot 0.13.0",
  "rand",
  "ring",
  "serde",
@@ -1510,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "fastdesk-host"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "fastdesk-capture",
@@ -1531,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "fastdesk-input"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "fastdesk-protocol",
  "thiserror 2.0.21",
@@ -1542,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "fastdesk-network"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1564,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "fastdesk-protocol"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
@@ -1574,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "fastdesk-ui"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "fastdesk-core",
  "slint",

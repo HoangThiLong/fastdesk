@@ -1,7 +1,68 @@
-use fastdesk_core::{process_working_set_mb, SessionMetrics, SessionState};
-use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use fastdesk_core::{
+    clear_recent_logs, log_revision, process_working_set_mb, recent_logs_text, SessionMetrics,
+    SessionState,
+};
+use slint::{
+    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
+};
 
 slint::include_modules!();
+
+/// Wires the built-in Log Console Drawer toggle, copy, clear, and live 400ms refresh timer.
+/// Caller must keep the returned `Timer` alive for the lifetime of `window.run()`.
+pub fn wire_log_drawer(window: &MainWindow) -> Timer {
+    let last_rev = Arc::new(AtomicU64::new(u64::MAX));
+
+    let weak_toggle = window.as_weak();
+    let rev_toggle = Arc::clone(&last_rev);
+    window.on_toggle_logs_requested(move || {
+        if let Some(win) = weak_toggle.upgrade() {
+            let next = !win.get_logs_visible();
+            win.set_logs_visible(next);
+            if next {
+                let rev = log_revision();
+                rev_toggle.store(rev, Ordering::Relaxed);
+                win.set_log_text(recent_logs_text().into());
+            }
+        }
+    });
+
+    window.on_copy_logs_requested(move || {
+        let text = recent_logs_text();
+        let _ = copy_to_clipboard(&text);
+    });
+
+    let weak_clear = window.as_weak();
+    let rev_clear = Arc::clone(&last_rev);
+    window.on_clear_logs_requested(move || {
+        clear_recent_logs();
+        rev_clear.store(log_revision(), Ordering::Relaxed);
+        if let Some(win) = weak_clear.upgrade() {
+            win.set_log_text("".into());
+        }
+    });
+
+    let timer = Timer::default();
+    let weak_poll = window.as_weak();
+    let rev_poll = Arc::clone(&last_rev);
+    timer.start(TimerMode::Repeated, Duration::from_millis(400), move || {
+        let Some(win) = weak_poll.upgrade() else {
+            return;
+        };
+        if !win.get_logs_visible() {
+            return;
+        }
+        let rev = log_revision();
+        if rev != rev_poll.swap(rev, Ordering::Relaxed) {
+            win.set_log_text(recent_logs_text().into());
+        }
+    });
+    timer
+}
 
 /// Updates the Client view's trusted hosts list model.
 pub fn set_trusted_hosts_model(window: &MainWindow, rows: Vec<TrustedDeviceRow>) {
@@ -13,8 +74,8 @@ pub fn set_host_trusted_clients_model(window: &MainWindow, rows: Vec<TrustedDevi
     window.set_host_trusted_clients(ModelRc::new(VecModel::from(rows)));
 }
 
-/// Supported WebRTC target bitrates (kbps) exposed in the UI dropdown.
-pub const BITRATE_PRESETS_KBPS: [u32; 4] = [1500, 3000, 5000, 8000];
+/// Supported WebRTC target bitrates (kbps) exposed in the UI selector (up to 20 Mbps for 1080p60).
+pub const BITRATE_PRESETS_KBPS: [u32; 6] = [1500, 3000, 5000, 8000, 12000, 20000];
 pub const DEFAULT_BITRATE_INDEX: usize = 1;
 
 /// Maps a UI bitrate selector index to kbps (defaults to 3000 kbps).
@@ -198,6 +259,8 @@ mod tests {
         assert_eq!(bitrate_kbps_from_index(1), 3000);
         assert_eq!(bitrate_kbps_from_index(2), 5000);
         assert_eq!(bitrate_kbps_from_index(3), 8000);
+        assert_eq!(bitrate_kbps_from_index(4), 12000);
+        assert_eq!(bitrate_kbps_from_index(5), 20000);
         assert_eq!(bitrate_kbps_from_index(99), 3000);
         assert_eq!(bitrate_kbps_from_index(-1), 1500);
 
@@ -205,6 +268,8 @@ mod tests {
         assert_eq!(index_from_bitrate_kbps(3000), 1);
         assert_eq!(index_from_bitrate_kbps(5000), 2);
         assert_eq!(index_from_bitrate_kbps(8000), 3);
+        assert_eq!(index_from_bitrate_kbps(12000), 4);
+        assert_eq!(index_from_bitrate_kbps(20000), 5);
     }
 
     #[test]
